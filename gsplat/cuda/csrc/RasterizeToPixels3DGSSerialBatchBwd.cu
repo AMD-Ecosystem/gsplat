@@ -446,6 +446,490 @@ inline bool rocm_use_bs64_bwd(const uint32_t tile_size, uint32_t &max_batch_size
 }
 #    endif
 
+// The wave32 counterpart (gfx1250 / MI455X), again for 64-pixel tiles
+// (tile_size == 8), up to GSPLAT_BS32_MULTITILE_MAXCDIM channels.
+#    if USE_ROCM && GSPLAT_WARP_SIZE == 32 && GSPLAT_BS32_MULTITILE_MAXCDIM > 0
+#        define GSPLAT_ROCM_BS32_MULTITILE_BWD 1
+#    else
+#        define GSPLAT_ROCM_BS32_MULTITILE_BWD 0
+#    endif
+
+#    if GSPLAT_ROCM_BS32_MULTITILE_BWD
+// ---------------------------------------------------------------------------
+// MI455X-class (wave32, gfx12) optimized backward for 64-pixel tiles
+// (tile_size == 8).
+//
+// MULTI-TILE: a GSPLAT_BS32_MULTITILE_THREADS-thread block is MT_WARPS wave32
+// waves, and every wave rasterizes its own 8x8 tile with two pixels per lane.
+// The tiles of a block are disjoint, so the waves never talk to each other:
+// there is no block-wide barrier and no shared batch, and all state (the
+// per-pixel accumulators as well as the current batch of gaussians, which is
+// broadcast with __shfl) lives in registers. The kernel uses no LDS at all,
+// which lets the register budget alone decide how many waves are resident.
+//
+//   * reductions are the VALU-only DPP ladder (dpp_permlane_warpSum32 /
+//     dpp_permlane_warpMax32) and leave the result in every lane,
+//   * so the epilogue can put one gradient component in each of the first
+//     NGRAD lanes and issue a single wave-wide atomic add instead of NGRAD
+//     serialized ones,
+//   * the CDIM-wide "colour behind this gaussian" accumulator is only ever
+//     consumed dotted with the per-pixel constant v_render_c, so it is kept as
+//     that one scalar (r_sdot). This reassociates the sum, so results match
+//     the generic kernel to rounding rather than bit for bit.
+//
+// ABSGRAD selects the v_means2d_abs path at compile time; when false its
+// accumulator, reduction and atomics are gone entirely.
+// ---------------------------------------------------------------------------
+template<uint32_t CDIM, typename scalar_t, bool ABSGRAD>
+__launch_bounds__(GSPLAT_BS32_MULTITILE_THREADS) __global__ void rasterize_bs32_multitile_to_pixels_3dgs_bwd_kernel(
+    const uint32_t I,
+    const uint32_t N,
+    const int64_t n_isects,
+    const bool packed,
+    // fwd inputs
+    const vec2 *__restrict__ means2d,         // [..., N, 2] or [nnz, 2]
+    const vec3 *__restrict__ conics,          // [..., N, 3] or [nnz, 3]
+    const scalar_t *__restrict__ colors,      // [..., N, CDIM] or [nnz, CDIM]
+    const scalar_t *__restrict__ opacities,   // [..., N] or [nnz]
+    const scalar_t *__restrict__ backgrounds, // [..., CDIM] or [nnz, CDIM]
+    const bool *__restrict__ masks,           // [..., tile_height, tile_width]
+    const uint32_t image_width,
+    const uint32_t image_height,
+    const uint32_t tile_width,
+    const uint32_t tile_height,
+    const uint32_t block_offset,              // first linear tile of this launch
+    const uint32_t block_count,               // number of linear tiles in this launch
+    const int64_t *__restrict__ tile_offsets, // [..., tile_height, tile_width]
+    const int32_t *__restrict__ flatten_ids,  // [n_isects]
+    // fwd outputs
+    const scalar_t *__restrict__ render_alphas, // [..., image_height, image_width, 1]
+    const int32_t *__restrict__ last_ids,       // [..., image_height, image_width]
+    // grad outputs
+    const scalar_t *__restrict__ v_render_colors, // [..., image_height,
+                                                  // image_width, CDIM]
+    const scalar_t *__restrict__ v_render_alphas, // [..., image_height, image_width, 1]
+    // grad inputs
+    vec2 *__restrict__ v_means2d_abs,  // [..., N, 2] or [nnz, 2]
+    vec2 *__restrict__ v_means2d,      // [..., N, 2] or [nnz, 2]
+    vec3 *__restrict__ v_conics,       // [..., N, 3] or [nnz, 3]
+    scalar_t *__restrict__ v_colors,   // [..., N, CDIM] or [nnz, CDIM]
+    scalar_t *__restrict__ v_opacities // [..., N] or [nnz]
+)
+{
+    constexpr uint32_t WAVE       = GSPLAT_WARP_SIZE;
+    constexpr uint32_t TILE_SIZE  = 8;
+    constexpr uint32_t BATCH_SIZE = WAVE; // one gaussian per lane
+    constexpr uint32_t MT_WARPS   = GSPLAT_BS32_MULTITILE_THREADS / WAVE;
+    constexpr uint32_t PPL        = TILE_SIZE * TILE_SIZE / WAVE; // pixels per lane
+    static_assert(GSPLAT_BS32_MULTITILE_THREADS % WAVE == 0, "the block must be a whole number of waves");
+
+    cg::thread_block_tile<GSPLAT_WARP_SIZE> warp = cg::tiled_partition<GSPLAT_WARP_SIZE>(cg::this_thread_block());
+    const uint32_t lane                          = threadIdx.x % WAVE;
+    const uint32_t warp_id                       = threadIdx.x / WAVE; // 0..MT_WARPS-1
+
+    // This wave's tile. A wave mapped past the end of the launch does nothing;
+    // that is safe because the kernel has no block-wide barrier, and the test
+    // is uniform across the wave (like the mask test below), so a wave is
+    // either entirely alive or entirely gone.
+    const uint32_t launch_tile = blockIdx.x * MT_WARPS + warp_id;
+    if(launch_tile >= block_count)
+    {
+        return;
+    }
+    const uint32_t linear_tile     = launch_tile + block_offset;
+    const uint32_t tiles_per_image = tile_width * tile_height;
+    const uint32_t image_id        = linear_tile / tiles_per_image;
+    const uint32_t tile_id         = linear_tile % tiles_per_image;
+    const uint32_t tile_y          = tile_id / tile_width;
+    const uint32_t tile_x          = tile_id % tile_width;
+
+    tile_offsets    += image_id * tile_height * tile_width;
+    render_alphas   += image_id * image_height * image_width;
+    last_ids        += image_id * image_height * image_width;
+    v_render_colors += image_id * image_height * image_width * CDIM;
+    v_render_alphas += image_id * image_height * image_width;
+    if(backgrounds != nullptr)
+    {
+        backgrounds += image_id * CDIM;
+    }
+    if(masks != nullptr)
+    {
+        masks += image_id * tile_height * tile_width;
+    }
+
+    // when the mask is provided, do nothing and return if
+    // this tile is labeled as False
+    if(masks != nullptr && !masks[tile_id])
+    {
+        return;
+    }
+
+    // Each lane owns PPL pixels of this wave's tile: p = lane + WAVE * s.
+    float px[PPL], py[PPL];
+    float T[PPL];                // running transmittance
+    float r_tf[PPL];             // T AFTER the last gaussian in this pixel
+    float r_va[PPL];             // v_render_alphas
+    float r_vrc[PPL][CDIM];      // v_render_colors
+    float r_bg[PPL];             // dot(backgrounds, v_render_colors)
+    float r_sdot[PPL];           // dot(colour behind the current gaussian, v_render_colors)
+    int32_t bin_final[PPL];      // tile-relative offset of the last contributing gaussian
+#        pragma unroll
+    for(uint32_t s = 0; s < PPL; ++s)
+    {
+        const uint32_t p     = lane + WAVE * s; // 0..63 within the tile
+        const uint32_t i     = tile_y * TILE_SIZE + p / TILE_SIZE;
+        const uint32_t j     = tile_x * TILE_SIZE + p % TILE_SIZE;
+        px[s]                = (float)j + 0.5f;
+        py[s]                = (float)i + 0.5f;
+        // clamp this value to the last pixel
+        const int32_t pix_id = min(i * image_width + j, image_width * image_height - 1);
+        const bool inside    = (i < image_height && j < image_width);
+        r_tf[s]              = 1.0f - render_alphas[pix_id];
+        T[s]                 = r_tf[s];
+        // Pixels outside the image get -1, so the inner-loop range test
+        // (offset <= bin_final) never passes for them.
+        bin_final[s]         = inside ? last_ids[pix_id] : -1;
+        r_va[s]              = v_render_alphas[pix_id];
+        r_bg[s]              = 0.f;
+        r_sdot[s]            = 0.f;
+#        pragma unroll
+        for(uint32_t k = 0; k < CDIM; ++k)
+        {
+            r_vrc[s][k] = v_render_colors[pix_id * CDIM + k];
+            if(backgrounds != nullptr)
+            {
+                r_bg[s] += backgrounds[k] * r_vrc[s][k];
+            }
+        }
+    }
+
+    // which gaussians to look through in this tile
+    const int64_t range_start = tile_offsets[tile_id];
+    const int64_t range_end
+        = (image_id == I - 1) && (tile_id == tile_width * tile_height - 1) ? n_isects : tile_offsets[tile_id + 1];
+    const int64_t num_intersections = range_end - range_start;
+    const int64_t num_batches       = (num_intersections + BATCH_SIZE - 1) / BATCH_SIZE;
+
+    // furthest gaussian any of this wave's 64 pixels needs
+    const int32_t warp_bin_final = dpp_permlane_warpMax32(max(bin_final[0], bin_final[1]));
+
+    // this lane's gaussian of the current batch (broadcast to the wave via __shfl)
+    int32_t g_reg = 0;
+    vec3 xy_opacity_reg;
+    vec3 conic_reg;
+    float rgb_reg[CDIM];
+    for(int64_t b = 0; b < num_batches; ++b)
+    {
+        // each lane fetches 1 gaussian from back to front
+        // 0 index will be furthest back in batch
+        // batch_end_offset is relative to this tile's first intersection.
+        const int64_t batch_end_offset = num_intersections - 1 - (int64_t)BATCH_SIZE * b;
+        const int64_t remaining        = batch_end_offset + 1;
+        const uint32_t batch_size      = static_cast<uint32_t>(remaining < BATCH_SIZE ? remaining : BATCH_SIZE);
+        if(lane < batch_size)
+        {
+            const int32_t g  = flatten_ids[range_start + batch_end_offset - lane]; // flatten index in [I * N] or [nnz]
+            g_reg            = g;
+            const vec2 xy    = means2d[g];
+            const float opac = opacities[g];
+            xy_opacity_reg   = {xy.x, xy.y, opac};
+            conic_reg        = conics[g];
+#        pragma unroll
+            for(uint32_t k = 0; k < CDIM; ++k)
+            {
+                rgb_reg[k] = colors[g * CDIM + k];
+            }
+        }
+
+        // process gaussians in the current batch for this wave's pixels
+        // 0 index is the furthest back gaussian in the batch
+        const int64_t first_t64 = batch_end_offset > warp_bin_final ? batch_end_offset - warp_bin_final : 0;
+        const uint32_t first_t  = first_t64 < batch_size ? static_cast<uint32_t>(first_t64) : batch_size;
+        for(uint32_t t = first_t; t < batch_size; ++t)
+        {
+            // broadcast gaussian t (held by lane t) to every lane in the wave
+            vec3 conic;
+            conic.x = __shfl(conic_reg.x, t);
+            conic.y = __shfl(conic_reg.y, t);
+            conic.z = __shfl(conic_reg.z, t);
+            vec3 xy_opac;
+            xy_opac.x = __shfl(xy_opacity_reg.x, t);
+            xy_opac.y = __shfl(xy_opacity_reg.y, t);
+            xy_opac.z = __shfl(xy_opacity_reg.z, t);
+            float rgb[CDIM];
+#        pragma unroll
+            for(uint32_t k = 0; k < CDIM; ++k)
+            {
+                rgb[k] = __shfl(rgb_reg[k], t);
+            }
+            const float opac             = xy_opac.z;
+            const int32_t isect_offset_t = static_cast<int32_t>(batch_end_offset - t);
+
+            // Phase 1: evaluate both of this lane's pixels in one basic block.
+            // Everything here is arithmetic on finite values, so it is safe to
+            // run for lanes that turn out invalid. Keeping the two pixels in
+            // one EXEC region lets their exp chains interleave; a per-pixel
+            // `if` would write EXEC in between and serialize them.
+            bool valid_s[PPL];
+            float alpha_s[PPL];
+            float vis_s[PPL];
+            vec2 delta_s[PPL];
+            bool any_valid = false;
+#        pragma unroll
+            for(uint32_t s = 0; s < PPL; ++s)
+            {
+                delta_s[s]              = {xy_opac.x - px[s], xy_opac.y - py[s]};
+                const GaussianWeight gw = eval_gaussian_weight(conic, delta_s[s].x, delta_s[s].y, opac);
+                vis_s[s]                = gw.vis;
+                alpha_s[s]              = gw.alpha;
+                // Bitwise & on purpose: && would short-circuit into an EXEC write.
+                valid_s[s]              = (isect_offset_t <= bin_final[s]) & gw.valid;
+                any_valid              |= valid_s[s];
+            }
+
+            // if all lanes are inactive in this wave, skip the gradient bodies
+            // and the reductions alike
+            if(!warp.any(any_valid))
+            {
+                continue;
+            }
+
+            float v_rgb_local[CDIM] = {0.f};
+            vec3 v_conic_local      = {0.f, 0.f, 0.f};
+            vec2 v_xy_local         = {0.f, 0.f};
+            vec2 v_xy_abs_local     = {0.f, 0.f};
+            float v_opacity_local   = 0.f;
+
+            // Phase 2: the gradient bodies. They read and write per-pixel
+            // state (T, r_sdot), so each keeps its own EXEC region.
+#        pragma unroll
+            for(uint32_t s = 0; s < PPL; ++s)
+            {
+                if(valid_s[s])
+                {
+                    const float alpha = alpha_s[s];
+                    const float vis   = vis_s[s];
+                    const vec2 delta  = delta_s[s];
+                    // compute the current T for this gaussian
+                    const float ra    = 1.0f / fmaxf(MIN_ONE_MINUS_ALPHA, 1.0f - alpha);
+                    T[s]             *= ra;
+                    // update v_rgb for this gaussian
+                    const float fac   = alpha * T[s];
+                    float rgb_dot     = 0.f; // dot(colour of this gaussian, v_render_c)
+#        pragma unroll
+                    for(uint32_t k = 0; k < CDIM; ++k)
+                    {
+                        v_rgb_local[k] += fac * r_vrc[s][k];
+                        rgb_dot        += rgb[k] * r_vrc[s][k];
+                    }
+                    // contribution from this pixel
+                    float v_alpha  = rgb_dot * T[s] - r_sdot[s] * ra;
+                    v_alpha       += r_tf[s] * ra * r_va[s];
+                    // contribution from background pixel
+                    if(backgrounds != nullptr)
+                    {
+                        v_alpha += -r_tf[s] * ra * r_bg[s];
+                    }
+
+                    if(opac * vis <= MAX_ALPHA)
+                    {
+                        const float v_sigma  = -opac * vis * v_alpha;
+                        v_conic_local.x     += 0.5f * v_sigma * delta.x * delta.x;
+                        v_conic_local.y     += v_sigma * delta.x * delta.y;
+                        v_conic_local.z     += 0.5f * v_sigma * delta.y * delta.y;
+                        const float v_x      = v_sigma * (conic.x * delta.x + conic.y * delta.y);
+                        const float v_y      = v_sigma * (conic.y * delta.x + conic.z * delta.y);
+                        v_xy_local.x        += v_x;
+                        v_xy_local.y        += v_y;
+                        if constexpr(ABSGRAD)
+                        {
+                            v_xy_abs_local.x += abs(v_x);
+                            v_xy_abs_local.y += abs(v_y);
+                        }
+                        v_opacity_local += vis * v_alpha;
+                    }
+
+                    r_sdot[s] += rgb_dot * fac;
+                }
+            }
+
+            // one VALU-only reduction across the wave; every lane gets the sum
+#        pragma unroll
+            for(uint32_t k = 0; k < CDIM; ++k)
+            {
+                v_rgb_local[k] = dpp_permlane_warpSum32(v_rgb_local[k]);
+            }
+            v_conic_local.x = dpp_permlane_warpSum32(v_conic_local.x);
+            v_conic_local.y = dpp_permlane_warpSum32(v_conic_local.y);
+            v_conic_local.z = dpp_permlane_warpSum32(v_conic_local.z);
+            v_xy_local.x    = dpp_permlane_warpSum32(v_xy_local.x);
+            v_xy_local.y    = dpp_permlane_warpSum32(v_xy_local.y);
+            if constexpr(ABSGRAD)
+            {
+                v_xy_abs_local.x = dpp_permlane_warpSum32(v_xy_abs_local.x);
+                v_xy_abs_local.y = dpp_permlane_warpSum32(v_xy_abs_local.y);
+            }
+            v_opacity_local = dpp_permlane_warpSum32(v_opacity_local);
+
+            const int32_t g = __shfl(g_reg, t); // flatten index in [I * N] or [nnz]
+
+            // Lane-scatter epilogue: lane l < NGRAD holds gradient component l
+            // and its destination, so the wave issues ONE atomic add with
+            // NGRAD lanes active instead of NGRAD serialized ones on lane 0.
+            //   [0, CDIM)          -> v_colors     [CDIM * g + k]
+            //   CDIM + 0 .. 2      -> v_conics     [3 * g + 0..2]
+            //   CDIM + 3 .. 4      -> v_means2d    [2 * g + 0..1]
+            //   CDIM + 5           -> v_opacities  [g]
+            //   CDIM + 6 .. 7      -> v_means2d_abs[2 * g + 0..1]   (ABSGRAD only)
+            constexpr uint32_t NGRAD = CDIM + 6u + (ABSGRAD ? 2u : 0u);
+            static_assert(NGRAD <= WAVE, "lane-scatter needs one lane per gradient component");
+
+            float *ls_ptr = nullptr;
+            float ls_val  = 0.f;
+            // The comparisons are against compile-time constants, so each one
+            // becomes a lane-mask select and the arrays stay in registers.
+#        pragma unroll
+            for(uint32_t k = 0; k < CDIM; ++k)
+            {
+                if(lane == k)
+                {
+                    ls_ptr = (float *)(v_colors) + CDIM * g + k;
+                    ls_val = v_rgb_local[k];
+                }
+            }
+            if(lane == CDIM + 0u)
+            {
+                ls_ptr = (float *)(v_conics) + 3 * g + 0;
+                ls_val = v_conic_local.x;
+            }
+            if(lane == CDIM + 1u)
+            {
+                ls_ptr = (float *)(v_conics) + 3 * g + 1;
+                ls_val = v_conic_local.y;
+            }
+            if(lane == CDIM + 2u)
+            {
+                ls_ptr = (float *)(v_conics) + 3 * g + 2;
+                ls_val = v_conic_local.z;
+            }
+            if(lane == CDIM + 3u)
+            {
+                ls_ptr = (float *)(v_means2d) + 2 * g + 0;
+                ls_val = v_xy_local.x;
+            }
+            if(lane == CDIM + 4u)
+            {
+                ls_ptr = (float *)(v_means2d) + 2 * g + 1;
+                ls_val = v_xy_local.y;
+            }
+            if(lane == CDIM + 5u)
+            {
+                ls_ptr = (float *)(v_opacities) + g;
+                ls_val = v_opacity_local;
+            }
+            if constexpr(ABSGRAD)
+            {
+                if(lane == CDIM + 6u)
+                {
+                    ls_ptr = (float *)(v_means2d_abs) + 2 * g + 0;
+                    ls_val = v_xy_abs_local.x;
+                }
+                if(lane == CDIM + 7u)
+                {
+                    ls_ptr = (float *)(v_means2d_abs) + 2 * g + 1;
+                    ls_val = v_xy_abs_local.y;
+                }
+            }
+            if(ls_ptr != nullptr)
+            {
+                unsafeAtomicAdd(ls_ptr, ls_val);
+            }
+        }
+    }
+}
+
+// Launch the wave32 multi-tile kernel over the linear tiles
+// [block_offset, block_offset + block_count) on `stream`.
+template<uint32_t CDIM>
+inline void launch_bs32_multitile_3dgs_bwd(
+    const uint32_t I,
+    const uint32_t N,
+    const int64_t n_isects,
+    const bool packed,
+    const at::Tensor &means2d,
+    const at::Tensor &conics,
+    const at::Tensor &colors,
+    const at::Tensor &opacities,
+    const at::optional<at::Tensor> &backgrounds,
+    const at::optional<at::Tensor> &masks,
+    const uint32_t image_width,
+    const uint32_t image_height,
+    const uint32_t tile_width,
+    const uint32_t tile_height,
+    const uint32_t block_offset,
+    const uint32_t block_count,
+    const at::Tensor &tile_offsets,
+    const at::Tensor &flatten_ids,
+    const at::Tensor &render_alphas,
+    const at::Tensor &last_ids,
+    const at::Tensor &v_render_colors,
+    const at::Tensor &v_render_alphas,
+    at::optional<at::Tensor> &v_means2d_abs,
+    at::Tensor &v_means2d,
+    at::Tensor &v_conics,
+    at::Tensor &v_colors,
+    at::Tensor &v_opacities,
+    decltype(GET_CURRENT_STREAM()) stream
+)
+{
+    constexpr uint32_t MT_WARPS = GSPLAT_BS32_MULTITILE_THREADS / GSPLAT_WARP_SIZE;
+    const dim3 threads          = {GSPLAT_BS32_MULTITILE_THREADS, 1, 1};
+    const dim3 grid             = {(block_count + MT_WARPS - 1) / MT_WARPS, 1, 1};
+
+    auto launch = [&]<bool ABSGRAD>()
+    {
+        rasterize_bs32_multitile_to_pixels_3dgs_bwd_kernel<CDIM, float, ABSGRAD><<<grid, threads, 0, stream>>>(
+            I,
+            N,
+            n_isects,
+            packed,
+            reinterpret_cast<const vec2 *>(means2d.const_data_ptr<float>()),
+            reinterpret_cast<const vec3 *>(conics.const_data_ptr<float>()),
+            colors.const_data_ptr<float>(),
+            opacities.const_data_ptr<float>(),
+            backgrounds.has_value() ? backgrounds.value().const_data_ptr<float>() : nullptr,
+            masks.has_value() ? masks.value().const_data_ptr<bool>() : nullptr,
+            image_width,
+            image_height,
+            tile_width,
+            tile_height,
+            block_offset,
+            block_count,
+            tile_offsets.const_data_ptr<int64_t>(),
+            flatten_ids.const_data_ptr<int32_t>(),
+            render_alphas.const_data_ptr<float>(),
+            last_ids.const_data_ptr<int32_t>(),
+            v_render_colors.const_data_ptr<float>(),
+            v_render_alphas.const_data_ptr<float>(),
+            v_means2d_abs.has_value() ? reinterpret_cast<vec2 *>(v_means2d_abs.value().data_ptr<float>()) : nullptr,
+            reinterpret_cast<vec2 *>(v_means2d.data_ptr<float>()),
+            reinterpret_cast<vec3 *>(v_conics.data_ptr<float>()),
+            v_colors.data_ptr<float>(),
+            v_opacities.data_ptr<float>()
+        );
+    };
+    if(v_means2d_abs.has_value())
+    {
+        launch.template operator()<true>();
+    }
+    else
+    {
+        launch.template operator()<false>();
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+#    endif
+
 template<uint32_t CDIM, typename scalar_t>
 __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
     const uint32_t I,
@@ -910,6 +1394,46 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
         }
 #    endif
 
+#    if GSPLAT_ROCM_BS32_MULTITILE_BWD
+        if constexpr(CDIM <= GSPLAT_BS32_MULTITILE_MAXCDIM)
+        {
+            if(tile_size == 8)
+            {
+                launch_bs32_multitile_3dgs_bwd<CDIM>(
+                    I,
+                    N,
+                    n_isects,
+                    packed,
+                    means2d,
+                    conics,
+                    colors,
+                    opacities,
+                    backgrounds,
+                    masks,
+                    image_width,
+                    image_height,
+                    tile_width,
+                    tile_height,
+                    0,
+                    n_tiles,
+                    tile_offsets,
+                    flatten_ids,
+                    render_alphas,
+                    last_ids,
+                    v_render_colors,
+                    v_render_alphas,
+                    v_means2d_abs,
+                    v_means2d,
+                    v_conics,
+                    v_colors,
+                    v_opacities,
+                    GET_CURRENT_STREAM()
+                );
+                return;
+            }
+        }
+#    endif
+
 #    ifndef USE_ROCM
         if(cudaFuncSetAttribute(
                rasterize_to_pixels_3dgs_bwd_kernel<CDIM, float>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size
@@ -1130,6 +1654,45 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernels(
                     );
                     C10_CUDA_KERNEL_LAUNCH_CHECK();
                     continue;
+                }
+#    endif
+#    if GSPLAT_ROCM_BS32_MULTITILE_BWD
+                if constexpr(CDIM <= GSPLAT_BS32_MULTITILE_MAXCDIM)
+                {
+                    if(tile_size == 8)
+                    {
+                        launch_bs32_multitile_3dgs_bwd<CDIM>(
+                            I,
+                            N,
+                            n_isects,
+                            packed,
+                            means2d,
+                            conics,
+                            colors,
+                            opacities,
+                            backgrounds,
+                            masks,
+                            image_width,
+                            image_height,
+                            tile_width,
+                            tile_height,
+                            static_cast<uint32_t>(block_offset),
+                            static_cast<uint32_t>(block_count),
+                            tile_offsets,
+                            flatten_ids,
+                            render_alphas,
+                            last_ids,
+                            v_render_colors,
+                            v_render_alphas,
+                            v_means2d_abs,
+                            v_means2d,
+                            v_conics,
+                            v_colors,
+                            v_opacities,
+                            stream
+                        );
+                        continue;
+                    }
                 }
 #    endif
                 rasterize_to_pixels_3dgs_bwd_kernel<CDIM, float><<<grid, threads, shmem_size, stream>>>(
