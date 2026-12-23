@@ -95,7 +95,85 @@ def format_jit_cuda_cflags(cuda_cflags):
     ]
 
 
-def get_build_parameters():
+# ---------------------------------------------------------------------------
+# ROCm wavefront width
+#
+# AMD GPUs execute either 64 lanes per wavefront (CDNA up to CDNA4: gfx9xx,
+# e.g. MI200/MI300/MI355X) or 32 lanes (RDNA and CDNA5: gfx10xx/11xx/12xx,
+# e.g. gfx1250 / MI455X). The HIP kernels size warp reductions, lane masks and
+# launcher shared memory from GSPLAT_WARP_SIZE, so the value has to reach both
+# the host and the device compile of every translation unit. The device pass
+# cross-checks it against the compiler's own target (see Utils.cuh), so a wrong
+# value is a build error rather than silently wrong gradients.
+# ---------------------------------------------------------------------------
+GSPLAT_WARP_SIZE_DEFINE = "-DGSPLAT_WARP_SIZE="
+
+
+def rocm_warp_size_for_arch(arch: str) -> int:
+    """Wavefront width (32 or 64) of a single ``gfx*`` offload arch."""
+    name = arch.strip().lower().split(":", 1)[0]
+    if not name.startswith("gfx") or len(name) < 4:
+        raise ValueError(f"Unrecognised ROCm GPU architecture: {arch!r}")
+    # gfx1xxx (gfx10/11/12, including the "-generic" names) is wave32;
+    # everything older (gfx8xx, gfx9xx, gfx9-generic, gfx9-4-generic) is wave64.
+    return 32 if name[3] == "1" else 64
+
+
+def rocm_warp_size_for_archs(archs) -> int:
+    """Common wavefront width of ``archs``; raises if they disagree."""
+    sizes = {arch: rocm_warp_size_for_arch(arch) for arch in archs}
+    if not sizes:
+        raise ValueError("No ROCm GPU architecture to derive a wavefront width from")
+    if len(set(sizes.values())) != 1:
+        raise ValueError(
+            "gsplat cannot build one binary for wave32 and wave64 GPUs at the "
+            f"same time (got {sizes}). Restrict ROCM_ARCHS / PYTORCH_ROCM_ARCH "
+            "to architectures with a single wavefront width."
+        )
+    return next(iter(sizes.values()))
+
+
+def get_rocm_jit_archs():
+    """Offload archs the torch JIT will compile for, in torch's own order of
+    precedence: ``PYTORCH_ROCM_ARCH`` if set, else the visible devices."""
+    env_archs = os.environ.get("PYTORCH_ROCM_ARCH", "").strip()
+    if env_archs:
+        return [a for a in re.split(r"[;,\s]+", env_archs) if a]
+    archs = []
+    for i in range(torch.cuda.device_count()):
+        props = torch.cuda.get_device_properties(i)
+        arch = getattr(props, "gcnArchName", "").split(":", 1)[0]
+        if arch and arch not in archs:
+            archs.append(arch)
+    return archs
+
+
+def get_rocm_warp_size(archs=None) -> int:
+    """Wavefront width for a ROCm build.
+
+    ``archs`` is the list of offload architectures the caller compiles for
+    (setup.py passes its own); when omitted, the archs the torch JIT will use
+    are taken. ``GSPLAT_WARP_SIZE`` (32 or 64) overrides detection, which is
+    needed when cross-compiling on a host whose GPUs are not the deployment
+    target.
+    """
+    override = os.environ.get("GSPLAT_WARP_SIZE", "").strip()
+    if override:
+        if override not in ("32", "64"):
+            raise ValueError(f"GSPLAT_WARP_SIZE must be 32 or 64, got {override!r}")
+        return int(override)
+    if archs is None:
+        archs = get_rocm_jit_archs()
+    if not archs:
+        raise RuntimeError(
+            "Cannot determine the ROCm wavefront width: PYTORCH_ROCM_ARCH is not "
+            "set and no GPU is visible. Set PYTORCH_ROCM_ARCH (e.g. gfx942, "
+            "gfx1250) or GSPLAT_WARP_SIZE=32|64."
+        )
+    return rocm_warp_size_for_archs(archs)
+
+
+def get_build_parameters(rocm_archs=None):
     name = "gsplat_cuda"
     current_dir = os.path.dirname(os.path.abspath(__file__))
 
@@ -229,6 +307,8 @@ def get_build_parameters():
         # USE_ROCM was added to later versions of PyTorch.
         # Define here to support older PyTorch versions as well:
         extra_cflags += ["-DUSE_ROCM", "-U__HIP_NO_HALF_CONVERSIONS__"]
+        # Host and device compiles must agree on the wavefront width.
+        extra_cflags += [f"{GSPLAT_WARP_SIZE_DEFINE}{get_rocm_warp_size(rocm_archs)}"]
     else:
         extra_cuda_cflags += ["--expt-relaxed-constexpr"]
 

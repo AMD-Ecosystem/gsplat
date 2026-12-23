@@ -231,6 +231,20 @@ def get_build_parameters():
 
     if torch.version.hip:
         extra_cflags += ["-DUSE_ROCM", "-U__HIP_NO_HALF_CONVERSIONS__"]
+        # The shared cuda/include headers (Common.h, Utils.cuh) and WarpSync.h
+        # need the wavefront width. Take it from the core build module, loaded
+        # by path so this file also works when imported standalone by setup.py.
+        import importlib.util
+
+        _core_spec = importlib.util.spec_from_file_location(
+            "gsplat_cuda_build_for_experimental",
+            os.path.join(_GSPLAT_ROOT, "cuda", "build.py"),
+        )
+        _core_build = importlib.util.module_from_spec(_core_spec)
+        _core_spec.loader.exec_module(_core_build)
+        extra_cflags.append(
+            f"{_core_build.GSPLAT_WARP_SIZE_DEFINE}{_core_build.get_rocm_warp_size()}"
+        )
         # GLM and cuda/include passed as raw -I so hipify never rewrites them.
         # (extra_cflags is later folded into extra_cuda_cflags, covering nvcc.)
         extra_cflags.append(_glm_include_flag)
