@@ -53,6 +53,26 @@ static_assert(
 );
 #endif
 
+// ---------------------------------------------------------------------------
+// ROCm build-time tuning knobs. Override with e.g.
+//   GSPLAT_EXTRA_DEFINES="GSPLAT_BS32_MULTITILE_MAXCDIM=0" python setup.py ...
+// ---------------------------------------------------------------------------
+#ifdef USE_ROCM
+// Largest CDIM handled by the wave32 multi-tile backward kernel in
+// RasterizeToPixels3DGSSerialBatchBwd.cu (tile_size == 8). Bounded by register
+// pressure (VGPRs ~69 + 5 * CDIM), not LDS; the hard ceiling is 24, where the
+// kernel's static_assert(NGRAD <= 32) fails. 0 disables the kernel.
+#    ifndef GSPLAT_BS32_MULTITILE_MAXCDIM
+#        define GSPLAT_BS32_MULTITILE_MAXCDIM 16
+#    endif
+// Threads per multi-tile workgroup: 4 wave32 waves, one 8x8 tile each. Keep it
+// a multiple of 4 waves (one per gfx1250 WGP SIMD32) so the register limit, not
+// the workgroup-slot limit, decides how many waves are resident.
+#    ifndef GSPLAT_BS32_MULTITILE_THREADS
+#        define GSPLAT_BS32_MULTITILE_THREADS 128
+#    endif
+#endif
+
 namespace gsplat
 {
 #if defined(__CUDACC__) || defined(__HIP__)
@@ -367,6 +387,21 @@ __device__ __forceinline__ float dpp_permlane_warpSum32(float v) {
     // block sizes are 16 or a multiple of 32, so this is the only partial case.
     const bool has_high_row = blockDim.x * blockDim.y * blockDim.z >= 32u;
     return has_high_row ? lo + hi : lo; // full-wave sum, broadcast to all lanes
+}
+
+// Same ladder for a 32-lane max, broadcast to all lanes. Full waves only: the
+// caller must run it with all 32 lanes of the wave active.
+template<int DPP_CTRL>
+__device__ __forceinline__ int32_t dpp_row_shr_max(int32_t v) {
+    return max(v, __builtin_amdgcn_update_dpp(v, v, DPP_CTRL, 0xf, 0xf, false));
+}
+
+__device__ __forceinline__ int32_t dpp_permlane_warpMax32(int32_t v) {
+    v = dpp_row_shr_max<0x118>(v); // row_shr:8
+    v = dpp_row_shr_max<0x114>(v); // row_shr:4
+    v = dpp_row_shr_max<0x112>(v); // row_shr:2
+    v = dpp_row_shr_max<0x111>(v); // row_shr:1
+    return max(__builtin_amdgcn_readlane(v, 15), __builtin_amdgcn_readlane(v, 31));
 }
 #endif
 
