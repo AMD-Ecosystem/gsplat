@@ -72,6 +72,8 @@ IS_ROCM = (
 WITH_SYMBOLS = os.getenv("WITH_SYMBOLS", "0") == "1"
 LINE_INFO = os.getenv("LINE_INFO", "0") == "1"
 ENABLE_TEST_COVERAGE = os.getenv("ENABLE_TEST_COVERAGE", "0") == "1"
+# Opt-in, off by default (see _make_rocm_extension).
+ROCM_FAST_MATH = os.getenv("ROCM_FAST_MATH", "0") == "1"
 
 def _find_rocm_sdk_in_site_packages():
     for sp in site.getsitepackages() + [site.getusersitepackages()]:
@@ -612,6 +614,16 @@ def _make_rocm_extension(sources, extra_include_paths, params, gpu_archs):
         hipcc_flags += ["-Wno-pass-failed"]
     if LINE_INFO:
         hipcc_flags += ["-gline-tables-only"]
+    if ROCM_FAST_MATH:
+        # The CUDA build uses nvcc -use_fast_math; the HIP build drops it (see
+        # _filter_rocm_host_flags), so e.g. 1.0f / x is a full IEEE division
+        # instead of one v_rcp_f32. -ffast-math is broader than nvcc's flag
+        # (it also assumes no NaN/Inf), hence opt-in.
+        hipcc_flags += ["-ffast-math"]
+    # e.g. GSPLAT_EXTRA_DEFINES="GSPLAT_BS32_MULTITILE_MAXCDIM=0" (see Utils.cuh)
+    for _define in os.getenv("GSPLAT_EXTRA_DEFINES", "").split():
+        cxx_flags.append(f"-D{_define}")
+        hipcc_flags.append(f"-D{_define}")
     # ROCm's clang defaults to the newest installed gcc libstdc++. gcc-14's
     # <format> pulls in bits/unicode.h, which has a libstdc++ bug (`++this;`
     # instead of `++*this;`) that clang rejects but g++ tolerates. Pin clang to
