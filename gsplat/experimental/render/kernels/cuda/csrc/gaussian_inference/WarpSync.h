@@ -28,9 +28,9 @@
 // search assumes 32 probing lanes. That 32-bit data layout is a contract shared
 // with other kernels and the host, so it must be preserved verbatim.
 //
-// On AMD GCN the hardware wavefront is 64 lanes wide, so a wavefront spans TWO
-// 32-lane logical warps (lanes 0-31 and lanes 32-63). We keep the 32-lane
-// semantics by:
+// On wave64 AMD hardware (CDNA up to CDNA4, gfx9xx) a wavefront is 64 lanes
+// wide, so it spans TWO 32-lane logical warps (lanes 0-31 and lanes 32-63). We
+// keep the 32-lane semantics by:
 //   - shuffling within width-32 subgroups, and
 //   - taking a full 64-bit __ballot and extracting the 32-bit half belonging to
 //     the caller's logical warp.
@@ -39,16 +39,29 @@
 // own independent 32-bit mask and its own lane 0, so packing code that keys off
 // (threadIdx.x & 31) and writes on lane 0 works unchanged.
 //
+// On wave32 AMD hardware (RDNA, CDNA5: gfx1250 / MI455X) a wavefront IS one
+// 32-lane logical warp, exactly as on CUDA: __ballot only ever carries the
+// caller's own 32 lanes in its low half, so it must not be shifted. Shifting by
+// (threadIdx.x & 32) there would return an empty mask for every odd warp.
+//
 // On CUDA these forward to the native _sync intrinsics with a full 32-lane mask.
 // ---------------------------------------------------------------------------
 
 #if defined(USE_ROCM) || defined(__HIP_PLATFORM_AMD__)
 
+#    ifndef GSPLAT_WARP_SIZE
+#        error "GSPLAT_WARP_SIZE is undefined: the build must pass -DGSPLAT_WARP_SIZE=32 or 64 (see gsplat/cuda/build.py)"
+#    endif
+
 __device__ __forceinline__ uint32_t WarpBallot32(bool pred)
 {
     const unsigned long long b = __ballot(pred);
-    const unsigned shift       = (threadIdx.x & 32u); // 0 or 32
+#    if GSPLAT_WARP_SIZE == 64
+    const unsigned shift = (threadIdx.x & 32u); // 0 or 32
     return static_cast<uint32_t>((b >> shift) & 0xFFFFFFFFull);
+#    else
+    return static_cast<uint32_t>(b & 0xFFFFFFFFull);
+#    endif
 }
 
 template<typename T>

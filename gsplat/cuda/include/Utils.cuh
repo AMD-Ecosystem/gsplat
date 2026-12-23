@@ -44,6 +44,15 @@
 #include <tuple>
 #include <type_traits>
 
+#if defined(USE_ROCM) && defined(__HIP_DEVICE_COMPILE__) && !defined(__SPIRV__)
+// GSPLAT_WARP_SIZE comes from the build system (see Common.h); make sure it is
+// the wavefront width of the GPU this translation unit is being compiled for.
+static_assert(
+    GSPLAT_WARP_SIZE == ::rocprim::arch::wavefront::min_size(),
+    "GSPLAT_WARP_SIZE does not match the wavefront width of the --offload-arch target"
+);
+#endif
+
 namespace gsplat
 {
 #if defined(__CUDACC__) || defined(__HIP__)
@@ -251,7 +260,7 @@ inline __device__ int32_t reduce_max_shuffle(int32_t val) {
     const unsigned long long mask = 0xFFFFFFFFFFFFFFFFULL;
 
     #pragma unroll
-    for (int offset = 32; offset > 0; offset /= 2) {
+    for (int offset = GSPLAT_WARP_SIZE / 2; offset > 0; offset /= 2) {
         val = max(val, __shfl_down_sync(mask, val, offset));
     }
     
@@ -263,7 +272,7 @@ inline __device__ void manual_warpSum(float& val) {
     unsigned long long warp_mask = __activemask();
       
     // Perform warp-level sum  
-    for (int offset = 32 ; offset > 0; offset /= 2) {  
+    for (int offset = GSPLAT_WARP_SIZE / 2; offset > 0; offset /= 2) {  
         float other = __shfl_down_sync(warp_mask, val, offset);  
         val += other;  
     }  
@@ -325,10 +334,54 @@ inline __device__ void manual_warpSum(float val[N]) {
     }  
 }
 
-template<int LOGICAL_WARP_SIZE = 64>
+#if GSPLAT_WARP_SIZE == 32
+// ---------------------------------------------------------------------------
+// Pure-VALU 32-lane all-reduce (sum) for wave32 (gfx1250). rocprim's
+// warp_reduce<float,32> lowers the cross-16 step to LDS-unit ops that dominate
+// the SQ_WAIT_INST_LDS stall in the 3DGS backward. gfx1250 dropped the CDNA
+// cross-16 DPP modes, so we keep the intra-16 reduction on the DPP row_shr
+// ladder and do the cross-16 combine + broadcast with readlane (VALU, no LDS).
+// ---------------------------------------------------------------------------
+template<int DPP_CTRL>
+__device__ __forceinline__ float dpp_row_shr_add(float v) {
+    int a = __float_as_int(v);
+    // dpp_ctrl / row_mask / bank_mask / bound_ctrl must all be compile-time constants.
+    int t = __builtin_amdgcn_update_dpp(a, a, DPP_CTRL, 0xf, 0xf, false);
+    return v + __int_as_float(t);
+}
+
+__device__ __forceinline__ float dpp_permlane_warpSum32(float v) {
+    // row_shr accumulates each 16-lane row's sum into that row's HIGHEST lane:
+    // after the ladder lane 15 = sum(0..15) and lane 31 = sum(16..31).
+    v = dpp_row_shr_add<0x118>(v); // row_shr:8
+    v = dpp_row_shr_add<0x114>(v); // row_shr:4
+    v = dpp_row_shr_add<0x112>(v); // row_shr:2
+    v = dpp_row_shr_add<0x111>(v); // row_shr:1
+    int vi = __float_as_int(v);
+    float lo = __int_as_float(__builtin_amdgcn_readlane(vi, 15)); // sum(0..15)
+    float hi = __int_as_float(__builtin_amdgcn_readlane(vi, 31)); // sum(16..31)
+    // A 16-thread block (tile_size 4) only fills the low row of its wave. The
+    // high row's lanes never execute, and unlike ds_bpermute (which returns 0
+    // for a disabled source lane) readlane returns whatever the register holds.
+    // Callers must keep every thread of the block alive up to this point, and
+    // block sizes are 16 or a multiple of 32, so this is the only partial case.
+    const bool has_high_row = blockDim.x * blockDim.y * blockDim.z >= 32u;
+    return has_high_row ? lo + hi : lo; // full-wave sum, broadcast to all lanes
+}
+#endif
+
+template<int LOGICAL_WARP_SIZE = GSPLAT_WARP_SIZE>
 __device__ inline void rocprim_warpSum_scalar(float& val, typename rocprim::warp_reduce<float,LOGICAL_WARP_SIZE>::storage_type*
             warp_storage_base)
 {
+#if GSPLAT_WARP_SIZE == 32
+    if constexpr (LOGICAL_WARP_SIZE == 32) {
+        // VALU-only 32-lane all-reduce; ignores the LDS scratch entirely.
+        (void)warp_storage_base;
+        val = dpp_permlane_warpSum32(val);
+        return;
+    }
+#endif
     using warp_reduce_t = rocprim::warp_reduce<float, LOGICAL_WARP_SIZE>;
     //constexpr int NUM_WARPS = BLOCK_SIZE / LOGICAL_WARP_SIZE;
 
@@ -348,7 +401,7 @@ __device__ inline void rocprim_warpSum_scalar(float& val, typename rocprim::warp
 
 //-----------------------------------------------------------------------------
 //  1. float overload  ────────────────────────────────────────────────────────
-template<int LOGICAL_WARP_SIZE = 64>
+template<int LOGICAL_WARP_SIZE = GSPLAT_WARP_SIZE>
 __device__ inline void rocprim_warpSum(float& x, typename rocprim::warp_reduce<float,LOGICAL_WARP_SIZE>::storage_type*
                     warp_storage_base)
 {
@@ -357,7 +410,7 @@ __device__ inline void rocprim_warpSum(float& x, typename rocprim::warp_reduce<f
 
 //-----------------------------------------------------------------------------
 //  2. vec2 / vec3 / vec4 overloads  ─────────────────────────────────────────-
-template<int LOGICAL_WARP_SIZE = 64>
+template<int LOGICAL_WARP_SIZE = GSPLAT_WARP_SIZE>
 __device__ inline void rocprim_warpSum(vec2& v, typename rocprim::warp_reduce<float,LOGICAL_WARP_SIZE>::storage_type*
                     warp_storage_base)
 {
@@ -365,7 +418,7 @@ __device__ inline void rocprim_warpSum(vec2& v, typename rocprim::warp_reduce<fl
     rocprim_warpSum_scalar<LOGICAL_WARP_SIZE>(v.y, warp_storage_base);
 }
 
-template<int LOGICAL_WARP_SIZE = 64>
+template<int LOGICAL_WARP_SIZE = GSPLAT_WARP_SIZE>
 __device__ inline void rocprim_warpSum(vec3& v, typename rocprim::warp_reduce<float,LOGICAL_WARP_SIZE>::storage_type*
                     warp_storage_base)
 {
@@ -374,7 +427,7 @@ __device__ inline void rocprim_warpSum(vec3& v, typename rocprim::warp_reduce<fl
     rocprim_warpSum_scalar<LOGICAL_WARP_SIZE>(v.z, warp_storage_base);
 }
 
-template<int LOGICAL_WARP_SIZE = 64>
+template<int LOGICAL_WARP_SIZE = GSPLAT_WARP_SIZE>
 __device__ inline void rocprim_warpSum(vec4& v, typename rocprim::warp_reduce<float,LOGICAL_WARP_SIZE>::storage_type*
                     warp_storage_base)
 {
@@ -386,7 +439,7 @@ __device__ inline void rocprim_warpSum(vec4& v, typename rocprim::warp_reduce<fl
 
 //-----------------------------------------------------------------------------
 //  3. fixed-size float array overload  ───────────────────────────────────────
-template<int N, int LOGICAL_WARP_SIZE = 64>
+template<int N, int LOGICAL_WARP_SIZE = GSPLAT_WARP_SIZE>
 __device__ inline void rocprim_warpSum(float (&a)[N], typename rocprim::warp_reduce<float,LOGICAL_WARP_SIZE>::storage_type*
                     warp_storage_base)
 {
@@ -403,7 +456,7 @@ inline __device__ void manual_dynamic_reduce_sum_vec2(
 ) {  
     // First, create a mask of all threads with matching labels  
     unsigned long long my_label_mask = 0;  
-    for (int i = 0; i < 64; ++i) {  
+    for (int i = 0; i < GSPLAT_WARP_SIZE; ++i) {  
         if (warp_active_mask & (1ULL << i)) {  
             long long lane_label = __shfl_sync(warp_active_mask, current_label, i);  
             if (lane_label == current_label) {  
@@ -453,7 +506,7 @@ inline __device__ void manual_dynamic_reduce_sum_vec3(
 ) {  
     // First, create a mask of all threads with matching labels  
     unsigned long long my_label_mask = 0;  
-    for (int i = 0; i < 64; ++i) {  
+    for (int i = 0; i < GSPLAT_WARP_SIZE; ++i) {  
         if (warp_active_mask & (1ULL << i)) {  
             long long lane_label = __shfl_sync(warp_active_mask, current_label, i);  
             if (lane_label == current_label) {  
@@ -506,7 +559,7 @@ inline __device__ void manual_dynamic_reduce_sum_vec4(
 ) {  
     // First, create a mask of all threads with matching labels  
     unsigned long long my_label_mask = 0;  
-    for (int i = 0; i < 64; ++i) {  
+    for (int i = 0; i < GSPLAT_WARP_SIZE; ++i) {  
         if (warp_active_mask & (1ULL << i)) {  
             long long lane_label = __shfl_sync(warp_active_mask, current_label, i);  
             if (lane_label == current_label) {  
@@ -563,7 +616,7 @@ inline __device__ void manual_dynamic_reduce_sum_mat3(
 ) {  
     // First, create a mask of all threads with matching labels  
     unsigned long long my_label_mask = 0;  
-    for (int i = 0; i < 64; ++i) {  
+    for (int i = 0; i < GSPLAT_WARP_SIZE; ++i) {  
         if (warp_active_mask & (1ULL << i)) {  
             long long lane_label = __shfl_sync(warp_active_mask, current_label, i);  
             if (lane_label == current_label) {  
