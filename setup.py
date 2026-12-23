@@ -549,7 +549,7 @@ def _filter_rocm_host_flags(cflags):
     return out
 
 
-def _make_rocm_extension(sources, extra_include_paths, params):
+def _make_rocm_extension(sources, extra_include_paths, params, gpu_archs):
     """Build gsplat.csrc with upstream sources and ROCm/HIP compile flags."""
     import torch
     from torch.utils.cpp_extension import CUDAExtension
@@ -564,9 +564,12 @@ def _make_rocm_extension(sources, extra_include_paths, params):
         [rocm_bin, rocm_llvm_bin, os.environ.get("PATH", "")]
     )
     rocm_lib = osp.join(rocm_home, "lib")
-    gpu_archs = get_rocm_archs()
     print(f"ROCm SDK root: {rocm_home}")
     print(f"GPU architectures: {gpu_archs}")
+    print(
+        "Wavefront width flag: "
+        + next(f for f in params.extra_cflags if f.startswith("-DGSPLAT_WARP_SIZE="))
+    )
 
     undef_macros = []
     define_macros = []
@@ -726,12 +729,19 @@ def get_extensions():
     gsplat_build = _load_build_module(
         "gsplat_cuda_build", os.path.join("gsplat", "cuda", "build.py")
     )
-    params = gsplat_build.get_build_parameters()
+    # On ROCm the wavefront width (GSPLAT_WARP_SIZE) is derived from the same
+    # offload architectures that are handed to hipcc below.
+    rocm_archs = get_rocm_archs() if IS_ROCM else None
+    params = gsplat_build.get_build_parameters(rocm_archs=rocm_archs)
     sources = [os.path.relpath(s, setup_dir) for s in params.sources]
 
     if IS_ROCM:
         _patch_compiler_abi_check()
-        return [_make_rocm_extension(sources, params.extra_include_paths, params)]
+        return [
+            _make_rocm_extension(
+                sources, params.extra_include_paths, params, rocm_archs
+            )
+        ]
 
     gsplat_ext = CUDAExtension(
         "gsplat.csrc",
