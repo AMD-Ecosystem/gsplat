@@ -38,7 +38,17 @@ using SupportedChannels = dispatch::IntParam<GSPLAT_NUM_CHANNELS>;
 
 namespace cg = cooperative_groups;
 
-#    if USE_ROCM
+// The wave64 kernel below relies on one 64-thread block being exactly one
+// wavefront and on the CDNA cross-row DPP modes (row_bcast15/31), neither of
+// which holds on wave32 hardware (gfx1250 / MI455X). There, 64-thread tiles use
+// the generic kernel: two wave32 waves per block.
+#    if USE_ROCM && GSPLAT_WARP_SIZE == 64
+#        define GSPLAT_ROCM_BS64_BWD 1
+#    else
+#        define GSPLAT_ROCM_BS64_BWD 0
+#    endif
+
+#    if GSPLAT_ROCM_BS64_BWD
 // ---------------------------------------------------------------------------
 // MI300-class (wave64, gfx9) optimized backward for 64-thread tiles
 // (tile_size == 8). One block is exactly one wavefront, so:
@@ -530,7 +540,7 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
     vec3 *conic_batch      = reinterpret_cast<vec3 *>(&xy_opacity_batch[block_size]); // [block_size]
     float *rgbs_batch      = (float *)&conic_batch[block_size];                       // [block_size * CDIM]
 #    if USE_ROCM
-    using warp_reduce_float_t = rocprim::warp_reduce<float, 64>;
+    using warp_reduce_float_t = rocprim::warp_reduce<float, GSPLAT_WARP_SIZE>;
     auto *warp_storage_base   = (typename warp_reduce_float_t::storage_type *)(rgbs_batch + block_size * CDIM);
 #    endif
 
@@ -555,7 +565,7 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
     // each thread loads one gaussian at a time before rasterizing
     const uint32_t tr = block.thread_rank();
 #    if USE_ROCM
-    cg::thread_block_tile<64> warp = cg::tiled_partition<64>(block);
+    cg::thread_block_tile<GSPLAT_WARP_SIZE> warp = cg::tiled_partition<GSPLAT_WARP_SIZE>(block);
 #    else
     cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
 #    endif
@@ -693,14 +703,14 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
                 }
             }
 #    if USE_ROCM
-            rocprim_warpSum<CDIM, 64>(v_rgb_local, warp_storage_base);
-            rocprim_warpSum<64>(v_conic_local, warp_storage_base);
-            rocprim_warpSum<64>(v_xy_local, warp_storage_base);
+            rocprim_warpSum<CDIM, GSPLAT_WARP_SIZE>(v_rgb_local, warp_storage_base);
+            rocprim_warpSum<GSPLAT_WARP_SIZE>(v_conic_local, warp_storage_base);
+            rocprim_warpSum<GSPLAT_WARP_SIZE>(v_xy_local, warp_storage_base);
             if(v_means2d_abs != nullptr)
             {
-                rocprim_warpSum<64>(v_xy_abs_local, warp_storage_base);
+                rocprim_warpSum<GSPLAT_WARP_SIZE>(v_xy_abs_local, warp_storage_base);
             }
-            rocprim_warpSum<64>(v_opacity_local, warp_storage_base);
+            rocprim_warpSum<GSPLAT_WARP_SIZE>(v_opacity_local, warp_storage_base);
 #    else
             warpSum<CDIM>(v_rgb_local, warp);
             warpSum(v_conic_local, warp);
@@ -833,9 +843,9 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
 
 #    if USE_ROCM
         const uint32_t block_size = tile_size * tile_size;
-        const uint32_t warps_per_block = (block_size + 63) / 64;
+        const uint32_t warps_per_block = (block_size + GSPLAT_WARP_SIZE - 1) / GSPLAT_WARP_SIZE;
         std::size_t warp_scratch_bytes
-            = warps_per_block * sizeof(typename rocprim::warp_reduce<float, 64>::storage_type);
+            = warps_per_block * sizeof(typename rocprim::warp_reduce<float, GSPLAT_WARP_SIZE>::storage_type);
         int64_t shmem_size = tile_size
                            * tile_size
                            * (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3) + sizeof(float) * CDIM)
@@ -845,7 +855,7 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
             = tile_size * tile_size * (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3) + sizeof(float) * CDIM);
 #    endif
 
-#    if USE_ROCM
+#    if GSPLAT_ROCM_BS64_BWD
         uint32_t bs64_max_batch_size = 0;
         if(rocm_use_bs64_bwd<CDIM>(tile_size, bs64_max_batch_size, shmem_size))
         {
@@ -1023,9 +1033,9 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernels(
 
 #    if USE_ROCM
         const uint32_t block_size = tile_size * tile_size;
-        const uint32_t warps_per_block = (block_size + 63) / 64;
+        const uint32_t warps_per_block = (block_size + GSPLAT_WARP_SIZE - 1) / GSPLAT_WARP_SIZE;
         std::size_t warp_scratch_bytes
-            = warps_per_block * sizeof(typename rocprim::warp_reduce<float, 64>::storage_type);
+            = warps_per_block * sizeof(typename rocprim::warp_reduce<float, GSPLAT_WARP_SIZE>::storage_type);
         int64_t shmem_size = tile_size
                            * tile_size
                            * (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3) + sizeof(float) * CDIM)
@@ -1034,7 +1044,7 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernels(
         int64_t shmem_size
             = tile_size * tile_size * (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3) + sizeof(float) * CDIM);
 #    endif
-#    if USE_ROCM
+#    if GSPLAT_ROCM_BS64_BWD
         uint32_t bs64_max_batch_size = 0;
         const bool use_bs64          = rocm_use_bs64_bwd<CDIM>(tile_size, bs64_max_batch_size, shmem_size);
 #    endif
@@ -1058,8 +1068,12 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernels(
             }
 #    else
             hipError_t err = hipFuncSetAttribute(
+#        if GSPLAT_ROCM_BS64_BWD
                 use_bs64 ? reinterpret_cast<void *>(rasterize_bs64_to_pixels_3dgs_bwd_kernel<CDIM, float>)
                          : reinterpret_cast<void *>(rasterize_to_pixels_3dgs_bwd_kernel<CDIM, float>),
+#        else
+                reinterpret_cast<void *>(rasterize_to_pixels_3dgs_bwd_kernel<CDIM, float>),
+#        endif
                 hipFuncAttributeMaxDynamicSharedMemorySize,
                 static_cast<int>(shmem_size)
             );
@@ -1080,7 +1094,7 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernels(
             if(block_count > 0)
             {
                 dim3 grid = {static_cast<uint32_t>(block_count), 1, 1};
-#    if USE_ROCM
+#    if GSPLAT_ROCM_BS64_BWD
                 if(use_bs64)
                 {
                     rasterize_bs64_to_pixels_3dgs_bwd_kernel<CDIM, float><<<grid, threads, shmem_size, stream>>>(

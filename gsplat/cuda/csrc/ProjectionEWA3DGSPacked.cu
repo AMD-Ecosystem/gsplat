@@ -579,7 +579,11 @@ __global__ void projection_ewa_3dgs_packed_bwd_kernel(
 
     auto warp = cg::tiled_partition<32>(cg::this_thread_block());
 
+#if USE_ROCM
+    unsigned int warp_thread_id = threadIdx.x % warpSize;
+#else
     unsigned int warp_thread_id = threadIdx.x % 64;
+#endif
     unsigned long long warp_active_mask = __activemask();
 
     if(sparse_grad)
@@ -632,7 +636,7 @@ __global__ void projection_ewa_3dgs_packed_bwd_kernel(
             manual_dynamic_reduce_sum_vec3(v_mean, gid, warp_thread_id, warp_active_mask);
 
             unsigned long long my_gid_mask = 0;
-            for(int i = 0; i < 64; ++i)
+            for(int i = 0; i < GSPLAT_WARP_SIZE; ++i)
             {
                 long long lane_gid_temp = __shfl_sync(warp_active_mask, gid, i);
                 if((warp_active_mask & (1ULL << i)) && (lane_gid_temp == gid))
@@ -655,7 +659,7 @@ __global__ void projection_ewa_3dgs_packed_bwd_kernel(
             manual_dynamic_reduce_sum_mat3(v_covar, gid, warp_thread_id, warp_active_mask);
 
             unsigned long long my_gid_mask = 0;
-            for(int i = 0; i < 64; ++i)
+            for(int i = 0; i < GSPLAT_WARP_SIZE; ++i)
             {
                 long long lane_gid_temp = __shfl_sync(warp_active_mask, gid, i);
                 if((warp_active_mask & (1ULL << i)) && (lane_gid_temp == gid))
@@ -687,7 +691,7 @@ __global__ void projection_ewa_3dgs_packed_bwd_kernel(
             manual_dynamic_reduce_sum_vec3(v_scale, gid, warp_thread_id, warp_active_mask);
 
             unsigned long long my_gid_mask = 0;
-            for(int i = 0; i < 64; ++i)
+            for(int i = 0; i < GSPLAT_WARP_SIZE; ++i)
             {
                 long long lane_gid_temp = __shfl_sync(warp_active_mask, gid, i);
                 if((warp_active_mask & (1ULL << i)) && (lane_gid_temp == gid))
@@ -769,7 +773,7 @@ __global__ void projection_ewa_3dgs_packed_bwd_kernel(
         manual_dynamic_reduce_sum_vec3(v_t, cid, warp_thread_id, warp_active_mask);
 
         unsigned long long my_cid_mask = 0;
-        for(int i = 0; i < 64; ++i)
+        for(int i = 0; i < GSPLAT_WARP_SIZE; ++i)
         {
             long long lane_cid_temp = __shfl_sync(warp_active_mask, cid, i);
             if((warp_active_mask & (1ULL << i)) && (lane_cid_temp == cid))
