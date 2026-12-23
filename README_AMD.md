@@ -115,22 +115,15 @@ PY
 
 ## 3. Build gsplat from source
 
-The HIP build needs the `glm` headers on the include path, in `~/.local/include`
-(the build searches there). Install glm from source once — do **not** rely on
-the in-tree `third_party/glm` submodule for the HIP build, as headers left
-inside the source tree get rewritten by hipify and fail to compile
-(`scalar_constants.inl: No such file`):
+The HIP build needs the `glm` headers, which ship as the in-tree
+`third_party/glm` submodule (pulled by the `--recursive` clone in step 1).
+`setup.py` stages them automatically into an out-of-tree cache
+(`~/.cache/gsplat/glm-include`) before the ROCm build, so **no manual glm
+install is required**. (The staging is necessary because headers left inside
+the source tree get rewritten by hipify and fail to compile —
+`scalar_constants.inl: No such file`; see Troubleshooting #5.)
 
-```bash
-git clone https://github.com/g-truc/glm.git
-cd glm
-cmake -DGLM_BUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF \
-      -DCMAKE_INSTALL_PREFIX:PATH=~/.local -B build .
-cmake --build build -- all
-cmake --build build -- install     # installs headers to ~/.local/include/glm
-```
-
-Then build and install gsplat:
+Build and install gsplat:
 
 ```bash
 cd /path/to/gsplat          # repo root
@@ -330,11 +323,16 @@ Each item below lists the **symptom**, the **cause**, and the **fix**.
 
 ### 5. `fatal error: glm/gtc/type_ptr.hpp: No such file or directory` during `setup.py`
 
-- **Cause:** glm is not on the HIP build's include path. The ROCm branch of
-  `setup.py` searches `~/.local/include`, not the in-tree `third_party/glm`
-  submodule — and pointing it at the in-tree copy makes hipify rewrite glm's
-  headers and fail instead with `scalar_constants.inl: No such file`.
-- **Fix:** install glm from source into `~/.local` (step 3):
+- **Cause:** the glm submodule was not checked out, so `setup.py` had nothing
+  to stage onto the HIP include path. Note the ROCm build deliberately does
+  **not** use the in-tree `third_party/glm` directly — pointing the include
+  path there makes hipify rewrite glm's headers and fail instead with
+  `scalar_constants.inl: No such file`, which is why `setup.py` copies the
+  headers to the out-of-tree cache `~/.cache/gsplat/glm-include`.
+- **Fix:** check out the submodule and rebuild —
+  `git submodule update --init --recursive`.
+- **Fallback** (building without submodules): install glm from source into
+  `~/.local`, which the build also searches —
   `git clone https://github.com/g-truc/glm.git && cd glm && cmake -DGLM_BUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_PREFIX:PATH=~/.local -B build . && cmake --build build -- all && cmake --build build -- install`.
 
 ### 6. `fused_ssim` build fails: `clang++: unknown argument '--maxrregcount=32' / '--use_fast_math' / -arch=sm_...`
@@ -356,7 +354,7 @@ Each item below lists the **symptom**, the **cause**, and the **fix**.
 | GPU arch | `gfx1250` (MI455X), wave32 |
 | venv/conda env | **outside** the repo (e.g. `~/venvs/gsplat-eco`) |
 | ROCm stack | `10.1.0` (stable `whl-next`) — keep every component on the same tag |
-| glm | install from source into `~/.local`: `cmake -DGLM_BUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_PREFIX:PATH=~/.local -B build . && cmake --build build -- all install` |
+| glm | automatic — `setup.py` stages the `--recursive` submodule into `~/.cache/gsplat/glm-include` (no manual install) |
 | Build | `source ./path.sh && export PYTORCH_ROCM_ARCH=gfx1250 && python setup.py bdist_wheel && pip install dist/gsplat-*.whl` |
 | Extra deps | `pip install -r examples/requirements.txt` + `pip install --no-build-isolation git+https://github.com/rahul-goel/fused-ssim@main` |
 | Tests | `pip install --no-build-isolation git+https://github.com/AMD-Ecosystem/nerfacc@gpinkert/mi450` + `python setup.py build_ext --inplace && pytest tests/` |

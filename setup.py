@@ -3,6 +3,7 @@ import os
 import os.path as osp
 import pathlib
 import platform
+import shutil
 import sys
 import re
 
@@ -260,8 +261,31 @@ def get_extensions():
         extra_compile_args["nvcc"] = hipcc_flags
         current_dir = pathlib.Path(__file__).parent.resolve()
 
+        # glm is vendored as a header-only submodule under the source tree, but
+        # on ROCm we must NOT add that in-tree copy to include_dirs: torch's
+        # hipify rewrites every project header that lives under the build dir
+        # (see torch.utils.cpp_extension, includes=[build_dir/*]) and mangles
+        # glm's .inl includes, breaking the build with
+        # "scalar_constants.inl: No such file". Instead stage the submodule's
+        # headers into an out-of-tree cache dir, which hipify leaves untouched
+        # (same reason the ~/.local/include copy works). This removes the need
+        # to `cmake --install` glm by hand. Falls back silently to whatever is
+        # already on the include path if the submodule was not checked out.
+        glm_src = current_dir / "gsplat" / "cuda" / "csrc" / "third_party" / "glm" / "glm"
+        glm_stage = pathlib.Path(os.path.expanduser("~/.cache/gsplat/glm-include"))
+        if glm_src.is_dir():
+            # Refresh the staged copy on every build so a bumped submodule can
+            # never leave stale headers behind. glm is header-only, so this is a
+            # few milliseconds.
+            glm_dst = glm_stage / "glm"
+            if glm_dst.exists():
+                shutil.rmtree(glm_dst)
+            glm_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(glm_src, glm_dst)
+
         include_dirs = [
             osp.join(current_dir, "gsplat", "cuda", "include"),
+            str(glm_stage),
             f"{os.environ['HOME']}/.local/include",
             f"{os.environ['ROCM_PATH']}/include",
             f"{os.environ['CPLUS_INCLUDE_PATH']}"
