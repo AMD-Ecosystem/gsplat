@@ -279,6 +279,23 @@ def _world_gaussian_to_image_gaussian_unscented_transform_shutter_pose(
     return mean_2d, cov_2d, valid_gaussian
 
 
+# rocSOLVER's batched solve puts the batch count in the y/z dimension of its
+# launch grids, which HIP caps at 65,535 blocks on some targets (gfx1250). A
+# batch of exactly 65,536 matrices comes back wrong without an error; larger
+# batches raise "invalid configuration argument". Stay below the cap on ROCm.
+_ROCM_MAX_INV_BATCH = 32768
+
+
+def _batched_inv(mats: Tensor) -> Tensor:
+    """``torch.linalg.inv_ex(mats).inverse`` for a batch of any size."""
+    batch = math.prod(mats.shape[:-2])
+    if not (torch.version.hip and mats.is_cuda) or batch <= _ROCM_MAX_INV_BATCH:
+        return torch.linalg.inv_ex(mats).inverse
+    chunks = mats.reshape(batch, *mats.shape[-2:]).split(_ROCM_MAX_INV_BATCH)
+    inverse = torch.cat([torch.linalg.inv_ex(chunk).inverse for chunk in chunks])
+    return inverse.reshape(mats.shape)
+
+
 def _add_blur(
     cov_2d: Tensor,  # [B, C, N, 2, 2]
     eps2d: float,
@@ -528,9 +545,9 @@ def _fully_fused_projection_with_ut(
     # Add a small epsilon to the diagonal to prevent torch.linalg.inv_ex from
     # producing NaN on singular matrices (invalid Gaussians are masked out
     # by valid_gaussian anyway, but autograd still propagates through the inverse).
-    cov_2d_inv = torch.linalg.inv_ex(
+    cov_2d_inv = _batched_inv(
         cov_2d + 1e-6 * torch.eye(2, dtype=cov_2d.dtype, device=cov_2d.device)
-    ).inverse  # [B, C, N, 2, 2]
+    )  # [B, C, N, 2, 2]
 
     # Apply opacity-based culling
     # Reference: https://arxiv.org/pdf/2402.00525 Section B.2
