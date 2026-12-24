@@ -1,17 +1,17 @@
 # MI455X (gfx1250, wave32) port onto gsplat 1.6 — work in progress
 
-Status as of 2026-12-24, 17:00 UTC. This file is a working note for resuming
+Status as of 2026-12-24, 17:25 UTC. This file is a working note for resuming
 the port; delete it before opening a pull request.
 
 **Where it stands.** The branch builds for gfx1250 and the full test suite runs
-to completion on an MI455X: 2574 passed, 91 failed. The wave32 `tile_size=8`
-backward kernel is now validated. The 91 failures have three causes, all
-diagnosed; none is fixed in the tree yet:
+to completion on an MI455X. The last full run (before the two fixes below) had
+2574 passed, 91 failed. The wave32 `tile_size=8` backward kernel is validated.
+The 91 failures have three causes:
 
 | Count | Test | Cause | State |
 |---|---|---|---|
-| 72 | `test_basic.py::test_fully_fused_projection_ut` | HIP/rocSOLVER launch-grid limit hit by the PyTorch reference, not by gsplat | Diagnosed; handling to be decided |
-| 16 | `test_basic.py::test_rasterize_to_pixels_eval3d` | FMA contraction in the from-world backward kernel on gfx1250 | Diagnosed; fix tried out of tree, not committed |
+| 72 | `test_basic.py::test_fully_fused_projection_ut` | HIP/rocSOLVER launch-grid limit hit by the PyTorch reference, not by gsplat | Fixed in `7a0df7c`; the 72 tests pass |
+| 16 | `test_basic.py::test_rasterize_to_pixels_eval3d` | FMA contraction in the from-world backward kernel on gfx1250 | Fix committed in `47e25b9`; **full rebuild and full test run from that commit not done yet** |
 | 2 | `test_basic.py::test_projection[batch_dims{1,2}-True-True-pinhole]` | Single-element `v_quats` mismatch (1 of 676,894), the kind amd-main documents on MI300X | Known |
 | 1 | `test_compression.py::test_png_compression` | `PLAS` not installed | Known |
 
@@ -44,6 +44,8 @@ No existing branch was changed. `sync/mi45x_support` is still at `b7cb115`.
 | `9e28c2b` | wave32 multi-tile backward kernel for `tile_size=8`, ported from `b0d53dd` | Executed and validated on MI455X, see "Multi-tile kernel" |
 | `694e11e` | Opt-in build knobs: `ROCM_FAST_MATH`, `KERNEL_RESOURCE_USAGE`, `SAVE_TEMPS`, `GSPLAT_EXTRA_DEFINES` | Flag assembly checked; no build made with any of them enabled |
 | `a023440` | `tests/test_rocm_tile8.py`: 60 ROCm-only tests of the `tile_size=8` kernels | All pass on MI455X; not run on a wave64 GPU |
+| `7a0df7c` | UT projection reference inverts in chunks of 32,768 on ROCm | `test_fully_fused_projection_ut`: 72 of 72 pass (they all failed before) |
+| `47e25b9` | wave32: from-world forward and backward files compiled without FMA contraction | Out-of-tree rebuilds only, see the eval3d section; wave64 builds unchanged by construction |
 
 Nothing in this branch has been re-tested on a wave64 GPU (MI300X/MI355X).
 
@@ -163,12 +165,14 @@ r = torch.linalg.inv_ex(a).inverse
 print((r @ a - torch.eye(2, device="cuda")).abs().max())   # ~0 at 65535, ~26 at 65536
 ```
 
-Open decision: (a) leave the tests failing and report upstream (two issues: HIP
-accepting grid 65,536 and running nothing, and rocSOLVER ignoring
-`maxGridSize`), or (b) chunk the inverse to fewer than 65,536 matrices per call
-under `torch.version.hip` in the reference, so the UT projection kernel gets
-compared. (b) has not been written; if it is, check that the 72 tests then
-actually pass.
+`torch.linalg.det` is not affected (checked up to 1,000,000 2x2 and 3x3
+matrices), so only the `inv_ex` call needed attention.
+
+Done in `7a0df7c`: under `torch.version.hip` the reference inverts in chunks of
+32,768 (`_batched_inv` in `_torch_impl_ut.py`). The 72 tests now pass, so the
+HIP UT projection kernel agrees with the reference on MI455X. Still worth
+reporting upstream as two issues: HIP accepting a grid of 65,536 and running
+nothing, and rocSOLVER ignoring `maxGridSize`.
 
 ### 16 failures: FMA contraction in the from-world backward kernel
 
@@ -245,32 +249,43 @@ elements over an absolute tolerance of 2e-3, the worst at 2.09e-3. Their
 check is marginal: a probe of the same configuration with different random
 inputs still exceeded 2e-3 on the build that passes all tests.
 
+Cost, `rasterization(with_ut=True, with_eval3d=True)` on `test_garden`
+(111,785 gaussians, 3 cameras), median of 40 iterations, two runs each:
+
+| Image, tile size | Pass | As built | Contraction off (fwd + bwd) |
+|---|---|---|---|
+| 1944x1260, 16 | forward | 2.43, 2.44 ms | 2.48, 2.50 ms |
+| 1944x1260, 16 | backward | 9.41, 9.48 ms | 9.19, 9.20 ms |
+| 648x420, 8 | forward | 1.16, 1.18 ms | 1.21, 1.19 ms |
+| 648x420, 8 | backward | 1.52, 1.50 ms | 1.51, 1.52 ms |
+
+The forward time includes projection and tile intersection. So about 2% on the
+forward and nothing measurable on the backward.
+
 Limits of this evidence:
 
 - The variants were single-translation-unit rebuilds linked against the other
   objects of the regular build. Only the eval3d tests were run on them, not the
   full suite.
-- Kernel time with contraction off was not measured.
 - Nothing was tried on wave64.
 
-Proposed fix, **not committed**:
+Committed in `47e25b9`: `#pragma clang fp contract(off)` at the top of
+`RasterizeToPixelsFromWorld3DGSParallelBatchBwd.cu`, `...ParallelBatchFwd.cu`
+and `...SerialBatchFwd.cu`, above every include (the glm templates have to be
+covered), only when `GSPLAT_WARP_SIZE == 32`, so MI300X builds are unchanged.
+The forward files are included so that the alpha recomputed in the backward
+does not differ from the forward by context-dependent fusions. No compiler
+flag is needed: a rebuild of the backward file with the pragma and default
+flags is clean (`v_scales[:, 0]` error 2e-4).
 
-1. Put `#pragma clang fp contract(off)` under `USE_ROCM` at the very top of
-   `RasterizeToPixelsFromWorld3DGSParallelBatchBwd.cu`,
-   `...ParallelBatchFwd.cu` and `...SerialBatchFwd.cu`, before any include (the
-   glm templates have to be covered). Doing forward and backward together also
-   keeps the alpha recomputed in the backward bit-identical to the forward,
-   which upstream's `safe_normalize` comment asks for and which the HIP path of
-   `safe_normalize` does not otherwise guarantee.
-2. Check whether the pragma works without a flag. Every variant above was built
-   with `-ffp-contract=fast-honor-pragmas`. On the two-line example this hipcc
-   honours the pragma under its default too, so the flag is probably not
-   needed, but that was not tried on the real translation unit. If it is
-   needed, it goes into the hipcc flags in `setup.py` and `gsplat/cuda/build.py`.
-3. Decide whether to apply it to all ROCm builds or only when
-   `GSPLAT_WARP_SIZE == 32`. Only the second leaves MI300X builds unchanged.
-4. Full rebuild, full test run, and time the from-world forward and backward
-   before and after.
+Still to do for this fix:
+
+1. Full rebuild from `47e25b9` and a full test run. Expected: the 16 eval3d
+   and the 72 UT failures gone. This was in progress when the note was written.
+2. `ROCM_FAST_MATH=1` adds `-ffast-math`; whether the pragma still wins there
+   was not checked.
+3. Decide whether wave64 should get the same pragma. It needs an MI300X to
+   measure; the tests pass there without it.
 
 ### RCCL segfault in the distributed tests (host, not gsplat)
 
@@ -289,8 +304,7 @@ ended run 2. That was on another machine and cannot be checked here.
 
 ## Not done
 
-- **Eval3d contraction fix.** Diagnosed, see above; needs the steps listed there.
-- **72 UT-projection failures.** Decision (a) or (b) above.
+- **Eval3d contraction fix.** Committed; needs the full rebuild and test run.
 - **Performance.** Nothing measured. Baseline from the old build, run
   2026-12-23 on the previous machine: 30k steps on Mip-NeRF360 `stump`,
   `--data_factor 4`: 377 s training, PSNR 26.84, SSIM 0.780, LPIPS 0.144,
@@ -307,14 +321,26 @@ ended run 2. That was on another machine and cannot be checked here.
 - **Fast math default.** The old build compiled with `-ffast-math`; amd-main
   does not. It is opt-in here (`ROCM_FAST_MATH=1`) until measured. Given the
   contraction finding, check the eval3d tests before enabling it anywhere.
-- **Numeric fixes.** amd-main has the near-depth clamp in `persp_proj`, but the
-  forward uses `max(near_plane, 1e-4)` and the VJP uses `1e-4` (`bcd989d`
-  unified them into `safe_depth`). `9c5a476` (`safe_scale` in the from-world
-  rasterizer, zero-length guard on the SH `rsqrtf`) and the matching
-  `torch.version.hip` branch in `_torch_impl.py` are absent. The from-world
-  backward still divides by `scale` unguarded.
+- **Numeric fixes.**
+  - amd-main has the near-depth clamp in `persp_proj`, but the forward uses
+    `max(near_plane, 1e-4)` and the VJP uses `1e-4`; `bcd989d` unified them
+    into `safe_depth`. Not ported.
+  - `9c5a476`, zero-length guard on the SH `rsqrtf`
+    (`SphericalHarmonicsCUDA.cu`, forward and VJP): not ported.
+  - `9c5a476`, `safe_scale` in the from-world rasterizer: probably not needed
+    in 1.6. Upstream now culls near-zero scales in the UT projection
+    (`ProjectionUT3DGSFused.cu`) and asserts `scale > 0` in the rasterizer.
+    Read from the code, not tested with a zero-scale gaussian.
+  - The `torch.version.hip` branch of `_persp_proj` in `_torch_impl.py`
+    (`b0d53dd`), which makes the reference clamp depth like the ROCm kernel:
+    not ported. It may turn the three `test_proj[...-pinhole]` ROCm xfails
+    into passes.
 - **Tests from the old branch.** `test_nearplane.py` has to be adapted: packed
-  `fully_fused_projection` returns 9 values in 1.6. `synth_rast_bwd_test.py`
+  `fully_fused_projection` returns 9 values in 1.6. Its backward test compares
+  a gradient norm with a constant recorded on the old build at 1e-5, and its
+  gaussians sit at depth 1 or more with `near_plane=0.1`, so it does not
+  exercise the clamp; a test with gaussians near the plane would say more.
+  `synth_rast_bwd_test.py`
   is an int32-overflow crash reproducer, not a tile 8 against 16 comparison as
   this note used to say; 1.6 already uses 64-bit offsets, so it may not be
   needed. `fd0313f`: not looked at yet.
@@ -384,8 +410,9 @@ cp build/lib.linux-x86_64-cpython-312/gsplat/csrc.so gsplat/csrc.so
 ```
 
 Then JIT-build the other extensions with the snippet in `README_AMD.md`
-("Step 3"). The wheel and `gsplat/csrc.so` currently on the development machine
-were built from `1946d99`; no kernel source has changed since.
+("Step 3"). The last completed build on the development machine is of
+`1946d99`; a rebuild with the `47e25b9` sources was running when this note was
+written (`20-build-fpcontract.log`).
 
 ### 4. Test
 
@@ -395,13 +422,14 @@ python -m pytest tests/ -q -rfE --tb=line --continue-on-collection-errors 2>&1 |
 
 ### 5. Order of work
 
-1. Eval3d contraction fix: implement, rebuild, full test run, timing.
-2. Decide and act on the 72 UT-projection failures.
+1. Full rebuild from `47e25b9` and a full test run.
+2. Numeric fixes (`safe_depth`, SH guard, reference depth clamp), then another
+   rebuild and test run.
 3. Benchmark `stump` against the old build's numbers; decide the wave32
    tile-size default, the fast-math default, and which remaining `b0d53dd`
    speedups are worth porting. Needs the dataset, `examples/requirements.txt`
    and `fused-ssim`.
-4. Numeric fixes, old-branch tests, `README_AMD.md`.
+4. Old-branch tests, `README_AMD.md`.
 5. Remove this file; open a pull request against `amd-main`.
 
 ## Local files on the development machine
@@ -419,6 +447,7 @@ Machine `heliosr-1b114-e02-4`. Nothing here is in the repository.
     a full traceback;
   - `repro/`: `hip_grid_limit.cpp`, `torch_batched_inv.py`,
     `rccl_ibverbs_segv.py`, and the eval3d probes `eval3d_probe.py`,
-    `eval3d_f64.py` (float64 reference comparison), `eval3d_bg.py`.
+    `eval3d_f64.py` (float64 reference comparison), `eval3d_bg.py`, and
+    `bench_eval3d.py` (the timing above).
 - The old clone, its baseline results and the logs `02` to `09` mentioned in
   earlier versions of this note are on the previous machine.
