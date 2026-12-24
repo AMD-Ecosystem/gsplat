@@ -16,6 +16,22 @@
  * limitations under the License.
  */
 
+// gfx1250 (wave32): compile this file without FMA contraction.
+//
+// hipcc fuses a multiply and an add into an FMA across statements by default.
+// In rasterize_gradient_bwd_kernel the v_scale / v_quat terms cancel by roughly
+// distance / scale (1e5 for small Gaussians), and with the fusions the gfx1250
+// backend picks, v_scales[:, 0] comes out about 100x noisier than the other
+// two components (test_rasterize_to_pixels_eval3d, use_hit_distance=False).
+//
+// Keep this above every #include: the fusions involved are inside the glm and
+// Utils.cuh helpers. The forward from-world files carry the same pragma, so
+// that the alpha recomputed here does not depend on which fusions each
+// kernel's surrounding code happens to allow.
+#if defined(USE_ROCM) && GSPLAT_WARP_SIZE == 32
+#    pragma clang fp contract(off)
+#endif
+
 #include "Config.h"
 
 #if GSPLAT_BUILD_3DGUT
