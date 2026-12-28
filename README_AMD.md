@@ -7,7 +7,7 @@ features), and test `gsplat` on AMD ROCm.
 
 | Component | Value |
 |---|---|
-| GPU | AMD Instinct MI300X (gfx942, wavefront-64); also run on MI325X (gfx942) and MI355X (gfx950) |
+| GPU | AMD Instinct MI300X (gfx942, wavefront-64); also run on MI325X (gfx942) and MI355X (gfx950). MI455X (gfx1250, wavefront-32): see [MI455X](#mi455x-gfx1250-wavefront-32) |
 | ROCm SDK | 10.1.0 (pip `rocm[libraries,devel,device-gfx942]`) |
 | PyTorch | 2.14.0+rocm10.1.0 (HIP build) |
 | Python | 3.12 |
@@ -210,6 +210,79 @@ grep -E '^FAILED' /tmp/pytest.log
 
 ---
 
+## MI455X (gfx1250, wavefront-32)
+
+MI455X executes 32-lane wavefronts; the GPUs above execute 64. The steps are
+the same as above, with these differences.
+
+**Install.** Use the `device-gfx1250` extras, including the matching
+torchvision if you run the example trainer:
+
+```bash
+pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ \
+    "torch[device-gfx1250]==2.14.0+rocm10.1.0" \
+    "rocm[libraries,devel,device-gfx1250]==10.1.0" \
+    "torchvision==0.29.0a0+rocm10.1.0" \
+    "amd-torchvision-device-gfx1250==0.29.0a0+rocm10.1.0"
+export PYTORCH_ROCM_ARCH=gfx1250
+```
+
+**Wavefront width.** The build derives it from the offload architecture
+(`gfx10`/`gfx11`/`gfx12` are 32, everything else 64) and compiles every
+translation unit with `-DGSPLAT_WARP_SIZE=32|64`. A library is built for one
+width: an architecture list that mixes the two is rejected. Setting
+`GSPLAT_WARP_SIZE` in the environment overrides the detection. The JIT
+extensions take the architecture from `PYTORCH_ROCM_ARCH`, or from the visible
+devices when it is unset.
+
+**What differs in the kernels on wavefront-32.**
+
+- `tile_size=8` for dense 3DGS rasterization uses
+  `rasterize_bs32_multitile_to_pixels_3dgs_bwd_kernel` for up to 16 colour
+  channels, and the generic backward kernel above that. The wave64 kernel
+  described above is not compiled.
+- The three world-space (eval3d) rasterizer files are compiled without
+  floating-point contraction. With hipcc's default contraction, `v_scales` and
+  `v_quats` of Gaussians with a scale below about 3e-4 lose accuracy on gfx1250
+  and 16 `test_rasterize_to_pixels_eval3d` cases fail. The cost is about 2% on
+  the eval3d forward pass and nothing measurable on the backward pass.
+
+**Expected result** (MI455X, ROCm 10.1.0 / torch 2.14.0+rocm10.1.0, with
+`nerfacc`, `scipy` and the example trainer's requirements installed):
+
+- Build: wheel and all JIT/experimental extensions compile with 0 errors
+  (about 18 minutes for the wheel with `MAX_JOBS=64`).
+- Tests: **2702 passed, 133 skipped, 8 xfailed, 5 xpassed, 3 failed** (about
+  6 minutes). The 3 failures are:
+  - `test_basic.py::test_projection[batch_dims1-True-True-pinhole]` and
+    `[batch_dims2-True-True-pinhole]`: one `v_quats` element out of 676,894,
+    relative error 7e-5, the same kind of mismatch as on MI300X;
+  - `test_compression.py::test_png_compression`, which needs `PLAS`.
+- The 5 xpasses are entries of the ROCm xfail list in `conftest.py` that do not
+  fail on this GPU: `test_rasterize_to_pixels[batch_dims{0,1,2}-128]` and two
+  `test_rasterize_to_pixels_eval3d[...-pinhole-8]` cases.
+
+**Training benchmark.** Mip-NeRF 360 `stump`, `examples/simple_trainer.py
+default --data_factor 4`, 30,000 steps, two runs per tile size. The trainer has
+no tile-size option; the `tile_size=8` rows override the library default.
+
+| `tile_size` | Training | PSNR | SSIM | LPIPS | Render | Gaussians |
+|---|---|---|---|---|---|---|
+| 16 (default) | 223 s, 222 s | 26.85, 26.91 | 0.782, 0.782 | 0.145, 0.144 | 2.44, 2.39 ms/image | 4.67 M, 4.75 M |
+| 8 | 218 s, 217 s | 26.90, 26.88 | 0.782, 0.783 | 0.144, 0.144 | 2.80, 2.71 ms/image | 4.59 M, 4.63 M |
+
+The number of Gaussians differs from run to run because densification is not
+deterministic. On a trained model (4.67 M Gaussians, 1244x825) `tile_size=8`
+halves the backward rasterizer (1.54 ms to 0.81 ms) and shortens the forward
+(0.69 ms to 0.41 ms), but tile intersection grows from 0.22 ms to 0.81 ms, and
+rendering is 13 to 15% slower. The default therefore stays at 16.
+
+**Fast math.** `ROCM_FAST_MATH=1` at build time adds `-ffast-math`. It is off
+by default. On MI455X it does not change the `stump` numbers (224 s, 223 s
+training; 2.45, 2.39 ms/image), and the test suite goes from 3 failures to 14.
+
+---
+
 ## Key gotchas (why each step matters)
 
 | Gotcha | Consequence if skipped | Guard |
@@ -221,3 +294,5 @@ grep -E '^FAILED' /tmp/pytest.log
 | Copy `csrc.so` into repo | pytest (`pythonpath=.`) imports stale extension | Step 2 |
 | 64-bit warp mask | `__shfl_*_sync` static-assert on wavefront-64 | in kernels |
 | Own `csrc` on include path | hipify never copies extension headers → skips | in `build.py` |
+| `export NCCL_IB_DISABLE=1` | On hosts where RCCL's InfiniBand probe crashes in `libibverbs`, the distributed tests segfault at `init_process_group` | env |
+| One wavefront width per build | An arch list mixing wave32 (gfx10/11/12) and wave64 targets is rejected | in `build.py` |
