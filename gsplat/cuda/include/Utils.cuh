@@ -1049,6 +1049,19 @@ inline __device__ void ortho_proj_vjp(
     v_mean3d += vec3(fx * v_mean2d[0], fy * v_mean2d[1], 0.f);
 }
 
+// Keep |z| away from zero before dividing by it; the sign is preserved. The
+// floor is far below any useful near plane, so it only acts where near-plane
+// culling does not (near_plane == 0, or the unculled `proj` entry point).
+// persp_proj and persp_proj_vjp must apply the same clamp, otherwise the
+// gradient is not the gradient of the function that was evaluated.
+#if USE_ROCM
+inline __device__ float safe_depth(const float z)
+{
+    const float kMinDepth = 1e-4f;
+    return fabsf(z) < kMinDepth ? copysignf(kMinDepth, z) : z;
+}
+#endif
+
 inline __device__ void persp_proj(
     // inputs
     const vec3 mean3d,
@@ -1059,22 +1072,12 @@ inline __device__ void persp_proj(
     const float cy,
     const uint32_t width,
     const uint32_t height,
-#if USE_ROCM
-    const float near_plane,
-#endif
     // outputs
     mat2 &cov2d,
     vec2 &mean2d
 )
 {
     float x = mean3d[0], y = mean3d[1], z = mean3d[2];
-
-#if USE_ROCM
-    // Clamp depth to avoid instability near z ~= 0.
-    const float kMinDepth = 1e-4f;
-    const float min_depth = fmaxf(near_plane, kMinDepth);
-    float z_safe = fabsf(z) < min_depth ? copysignf(min_depth, z) : z;
-#endif
 
     float tan_fovx  = 0.5f * width / fx;
     float tan_fovy  = 0.5f * height / fy;
@@ -1084,6 +1087,7 @@ inline __device__ void persp_proj(
     float lim_y_neg = cy / fy + 0.3f * tan_fovy;
 
 #if USE_ROCM
+    const float z_safe = safe_depth(z);
     float rz  = 1.f / z_safe;
     float rz2 = rz * rz;
     float tx  = z_safe * min(lim_x_pos, max(-lim_x_neg, x * rz));
@@ -1128,12 +1132,6 @@ inline __device__ void persp_proj_vjp(
 {
     float x = mean3d[0], y = mean3d[1], z = mean3d[2];
 
-#if USE_ROCM
-    // Clamp depth in backward to avoid exploding gradients near z ~= 0.
-    const float kMinDepth = 1e-4f;
-    float z_safe = fabsf(z) < kMinDepth ? copysignf(kMinDepth, z) : z;
-#endif
-
     float tan_fovx  = 0.5f * width / fx;
     float tan_fovy  = 0.5f * height / fy;
     float lim_x_pos = (width - cx) / fx + 0.3f * tan_fovx;
@@ -1142,6 +1140,7 @@ inline __device__ void persp_proj_vjp(
     float lim_y_neg = cy / fy + 0.3f * tan_fovy;
 
 #if USE_ROCM
+    const float z_safe = safe_depth(z);
     float rz  = 1.f / z_safe;
     float rz2 = rz * rz;
     float tx  = z_safe * min(lim_x_pos, max(-lim_x_neg, x * rz));

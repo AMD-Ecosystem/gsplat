@@ -151,11 +151,7 @@ __global__ void projection_ewa_3dgs_packed_fwd_kernel(
         switch(camera_model)
         {
         case CameraModelType::PINHOLE: // perspective projection
-            #if USE_ROCM
-        persp_proj(mean_c, covar_c, Ks[0], Ks[4], Ks[2], Ks[5], image_width, image_height, near_plane, covar2d, mean2d);
-#else
-        persp_proj(mean_c, covar_c, Ks[0], Ks[4], Ks[2], Ks[5], image_width, image_height, covar2d, mean2d);
-#endif
+            persp_proj(mean_c, covar_c, Ks[0], Ks[4], Ks[2], Ks[5], image_width, image_height, covar2d, mean2d);
             break;
         case CameraModelType::ORTHO: // orthographic projection
             ortho_proj(mean_c, covar_c, Ks[0], Ks[4], Ks[2], Ks[5], image_width, image_height, covar2d, mean2d);

@@ -79,6 +79,15 @@ def _persp_proj(
     assert Ks.shape == batch_dims + (C, 3, 3), Ks.shape
 
     tx, ty, tz = torch.unbind(means, dim=-1)  # [..., C, N]
+    if torch.version.hip:
+        # The ROCm kernels keep |z| >= 1e-4 before dividing by it (safe_depth in
+        # Utils.cuh) and differentiate as if the clamped value were z. Do the
+        # same here; depths outside the clamp are left bit-identical.
+        tz_safe = torch.where(
+            tz.abs() < 1e-4, torch.copysign(torch.full_like(tz, 1e-4), tz), tz
+        )
+        tz = tz + (tz_safe - tz).detach()
+        means = torch.stack([tx, ty, tz], dim=-1)
     tz2 = tz**2  # [..., C, N]
 
     fx = Ks[..., 0, 0, None]  # [..., C, 1]

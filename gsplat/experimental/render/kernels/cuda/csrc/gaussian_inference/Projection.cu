@@ -168,11 +168,7 @@ __global__ void __launch_bounds__(CTA_SIZE, FUSE_SH ? FUSED_MIN_BLOCKS : PROJ_MI
         {
         case CameraModelType::PINHOLE:
             gsplat::persp_proj(
-                mean_c, covar_c, Ks_b[0], Ks_b[4], Ks_b[2], Ks_b[5], image_width, image_height,
-#if USE_ROCM
-                near_plane,
-#endif
-                covar2d, mean2d
+                mean_c, covar_c, Ks_b[0], Ks_b[4], Ks_b[2], Ks_b[5], image_width, image_height, covar2d, mean2d
             );
             break;
         case CameraModelType::ORTHO:
