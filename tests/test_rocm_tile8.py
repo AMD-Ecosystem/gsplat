@@ -257,9 +257,14 @@ def test_rasterize_to_pixels_tile8(
     torch.manual_seed(42)
 
     width, height = test_data["width"], test_data["height"]
-    means2d, conics, opacities, isect_offsets, flatten_ids, n_rows = (
-        _project_and_intersect(test_data, batch_dims, width, height, packed=False)
-    )
+    (
+        means2d,
+        conics,
+        opacities,
+        isect_offsets,
+        flatten_ids,
+        n_rows,
+    ) = _project_and_intersect(test_data, batch_dims, width, height, packed=False)
     colors = torch.rand(n_rows + (channels,), device=device)
     backgrounds = torch.rand(n_rows[:-1] + (channels,), device=device)
 
@@ -385,9 +390,14 @@ def test_rasterize_to_pixels_tile8_kernel_paths(
 
     width = test_data["width"] - crop[0]
     height = test_data["height"] - crop[1]
-    means2d, conics, opacities, isect_offsets, flatten_ids, n_rows = (
-        _project_and_intersect(test_data, batch_dims, width, height, packed=packed)
-    )
+    (
+        means2d,
+        conics,
+        opacities,
+        isect_offsets,
+        flatten_ids,
+        n_rows,
+    ) = _project_and_intersect(test_data, batch_dims, width, height, packed=packed)
     image_dims = isect_offsets.shape[:-2]
     pad = GENERIC_CHANNELS - DEDICATED_CHANNELS
 
