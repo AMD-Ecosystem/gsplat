@@ -64,7 +64,15 @@ __device__ void sh_l1_plus_coeffs_to_color_fast(
     {
         // Normally rsqrt is faster than sqrt, but --use_fast_math will optimize
         // sqrt on single precision, so we use sqrt here.
+#ifdef USE_ROCM
+        // dir is the unnormalized (mean - camera position) and is exactly zero
+        // for a Gaussian on the camera centre, where rsqrtf returns Inf and
+        // 0 * Inf turns every band into NaN.
+        const float l = dir.x * dir.x + dir.y * dir.y + dir.z * dir.z;
+        float inorm   = l > 0.0f ? rsqrtf(l) : 0.0f;
+#else
         float inorm = rsqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+#endif
         float x     = dir.x * inorm;
         float y     = dir.y * inorm;
         float z     = dir.z * inorm;
@@ -171,7 +179,14 @@ __device__ void sh_l1_plus_coeffs_to_color_fast_vjp(
     {
         return;
     }
+#ifdef USE_ROCM
+    // Same guard as the forward. inorm = 0 also zeroes v_dir below: a
+    // zero-length direction carries no view-dependent signal.
+    const float l = dir.x * dir.x + dir.y * dir.y + dir.z * dir.z;
+    float inorm   = l > 0.0f ? rsqrtf(l) : 0.0f;
+#else
     float inorm = rsqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+#endif
     float x     = dir.x * inorm;
     float y     = dir.y * inorm;
     float z     = dir.z * inorm;
