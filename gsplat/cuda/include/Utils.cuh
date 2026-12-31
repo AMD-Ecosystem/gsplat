@@ -71,6 +71,12 @@ static_assert(
 #    ifndef GSPLAT_BS32_MULTITILE_THREADS
 #        define GSPLAT_BS32_MULTITILE_THREADS 128
 #    endif
+// wave32 intersect_tile_kernel (IntersectTile.cu): in the emit pass, a Gaussian
+// with at least this many tile intersections is written by all 32 lanes of its
+// wave instead of by its own lane alone. 0 compiles the stock kernel.
+#    ifndef GSPLAT_ISECT_WAVE_MIN_TILES
+#        define GSPLAT_ISECT_WAVE_MIN_TILES 64
+#    endif
 #endif
 
 namespace gsplat

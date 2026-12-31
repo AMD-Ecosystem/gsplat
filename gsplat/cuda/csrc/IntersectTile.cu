@@ -216,6 +216,522 @@ inline __device__ uint32_t accutile_process_tiles(
     return tiles_count;
 }
 
+#if defined(USE_ROCM) && GSPLAT_WARP_SIZE == 32 && GSPLAT_ISECT_WAVE_MIN_TILES > 0
+// ============================================================
+// Main intersection kernel, wave32 (gfx1250 / MI455X)
+// ============================================================
+//
+// Same inputs, outputs and output layout as the stock kernel in the #else
+// branch below. The difference is who writes the entries of a large Gaussian.
+//
+// The stock kernel gives every Gaussian one thread, which walks all tiles of
+// that Gaussian serially, in both passes. A wave is only done when its slowest
+// lane is, and one Gaussian that covers the image (16,000 tiles for 1244x825
+// pixels at tile_size 8) keeps the whole launch waiting for a single lane.
+//
+// Here:
+//   * pass 1 counts a column of tiles in closed form instead of tile by tile;
+//   * pass 2 leaves Gaussians below GSPLAT_ISECT_WAVE_MIN_TILES to their own
+//     lane, exactly as before, and hands each larger one to the whole wave:
+//     the lanes take the entries k = lane, lane + 32, ... of every run.
+//
+// Which tiles a Gaussian covers is still computed by the lane that owns it,
+// by one copy of the stock statements that both passes and both ways of
+// writing go through, so the count of pass 1 and the entries of pass 2 cannot
+// disagree. The other lanes read the owner's result with readlane.
+//
+// No lane may return early: every lane has to reach the cooperative rounds.
+
+__device__ __forceinline__ int32_t isect_wave_read(const int32_t v, const int src_lane)
+{
+    return __builtin_amdgcn_readlane(v, src_lane);
+}
+
+__device__ __forceinline__ int64_t isect_wave_read(const int64_t v, const int src_lane)
+{
+    const uint32_t lo = static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int32_t>(v), src_lane));
+    const uint32_t hi = static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int32_t>(v >> 32), src_lane));
+    return static_cast<int64_t>((static_cast<uint64_t>(hi) << 32) | lo);
+}
+
+template<typename scalar_t>
+__global__ void intersect_tile_kernel(
+    const int64_t offset,
+    const int64_t count,
+    // if the data is [...,  N, ...] or [nnz, ...] (packed)
+    const bool packed,
+    // parallelize over I * N, only used if packed is False
+    const uint32_t I,
+    const uint32_t N,
+    // parallelize over nnz, only used if packed is True
+    const uint32_t nnz,
+    const int64_t *__restrict__ image_ids,    // [nnz] optional
+    const int64_t *__restrict__ gaussian_ids, // [nnz] optional
+    // data
+    const scalar_t *__restrict__ means2d,            // [..., N, 2] or [nnz, 2]
+    const int32_t *__restrict__ radii,               // [..., N, 2] or [nnz, 2]
+    const scalar_t *__restrict__ depths,             // [..., N] or [nnz]
+    const float *__restrict__ conics,                // [..., N, 3] or [nnz, 3]  (Sigma^{-1} upper tri)
+    const float *__restrict__ opacities,             // [..., N] or [nnz]
+    const int64_t *__restrict__ cum_tiles_per_gauss, // [..., N] or [nnz]
+    const uint32_t tile_size,
+    const uint32_t tile_width,
+    const uint32_t tile_height,
+    const uint32_t tile_n_bits,
+    const uint32_t image_n_bits,
+    const int64_t key_start,
+    const int64_t key_end,
+    const bool *__restrict__ tile_mask,    // [I, tile_height, tile_width] optional
+    int32_t *__restrict__ tiles_per_gauss, // [..., N] or [nnz]
+    int64_t *__restrict__ isect_ids,       // [n_isects]
+    int32_t *__restrict__ flatten_ids      // [n_isects]
+)
+{
+    // parallelize over I * N.
+    uint32_t idx           = cg::this_grid().thread_rank();
+    const bool first_pass  = cum_tiles_per_gauss == nullptr;
+    const int32_t lane     = static_cast<int32_t>(threadIdx.x & (GSPLAT_WARP_SIZE - 1));
+    const uint32_t n_tiles = tile_width * tile_height;
+
+    // This lane has a Gaussian with a positive radius.
+    bool my_valid  = false;
+    float radius_x = 0.f, radius_y = 0.f;
+    float2 mean2d        = {0.f, 0.f};
+    int64_t iid          = 0;
+    int64_t iid_enc      = 0;
+    int64_t depth_id_enc = 0;
+    if(idx < count)
+    {
+        idx      += offset;
+        radius_x  = radii[idx * 2];
+        radius_y  = radii[idx * 2 + 1];
+        if(radius_x <= 0 || radius_y <= 0)
+        {
+            if(first_pass)
+            {
+                tiles_per_gauss[idx] = 0;
+            }
+        }
+        else
+        {
+            my_valid = true;
+            mean2d   = {(float)means2d[2 * idx], (float)means2d[2 * idx + 1]};
+            iid      = packed ? image_ids[idx] : idx / N;
+            if(!first_pass)
+            {
+                iid_enc = iid << (32 + tile_n_bits);
+
+                // See the stock kernel: the 32-bit key is the float bit pattern
+                // of the depth, monotonic for the non-negative depths that
+                // reach here.
+                float depth_f = static_cast<float>(depths[idx]);
+                assert(depth_f >= 0.f);
+                depth_id_enc = __float_as_uint(depth_f);
+            }
+        }
+    }
+
+    // Every tile key of this lane's image is inside [key_start, key_end), so
+    // the per-tile key test of the stock kernel always passes. False only in a
+    // multi-device launch, for an image whose tiles are not all assigned to
+    // this device; its Gaussians keep the stock tile-by-tile loop.
+    const int64_t image_key0 = iid * n_tiles;
+    const bool my_all_keys   = image_key0 >= key_start && image_key0 + n_tiles <= key_end;
+
+    if(conics != nullptr && opacities != nullptr)
+    {
+        // AccuTile: conservative ellipse intersection using the full 2x2 inverse covariance.
+        // Per-lane setup: the stock statements, for this lane's own Gaussian.
+        float A = 1.f, B = 0.f, C = 1.f, disc = -1.f, t = 0.f;
+        float2 bbox_min = {0.f, 0.f}, bbox_max = {0.f, 0.f};
+        float2 bbox_argmin = {0.f, 0.f}, bbox_argmax = {0.f, 0.f};
+        int2 rect_min = {0, 0}, rect_max = {0, 0};
+        bool isY         = false;
+        // This lane's Gaussian reaches the tile walk, over my_ncols tile
+        // columns (rows if isY).
+        bool my_walk     = false;
+        int32_t my_ncols = 0;
+        if(my_valid)
+        {
+            // conic = (a, b, c) = upper triangle of Sigma^{-1}
+            // Quadratic form: a*dx^2 + 2*b*dx*dy + c*dy^2
+            A = conics[idx * 3];
+            B = conics[idx * 3 + 1];
+            C = conics[idx * 3 + 2];
+
+            // disc = B^2 - A*C = -(det Sigma^{-1})
+            disc = B * B - A * C;
+
+            // Opacity-aware isocontour level: alpha = opacity * exp(-0.5 * q) >= ALPHA_THRESHOLD
+            // => q <= 2 * ln(opacity / ALPHA_THRESHOLD). Cap at GAUSSIAN_EXTEND^2 (same as the gsplat radius budget).
+            const float opacity = opacities[idx];
+            t                   = fminf(GAUSSIAN_EXTEND * GAUSSIAN_EXTEND, 2.0f * __logf(opacity / ALPHA_THRESHOLD));
+
+            // SNUGBOX: tight axis-aligned bounding box of the ellipse
+            float neg_t_over_disc = -t / disc;
+            float x_extent        = sqrtf(neg_t_over_disc * C);
+            float y_extent        = sqrtf(neg_t_over_disc * A);
+
+            bbox_min = {mean2d.x - x_extent, mean2d.y - y_extent};
+            bbox_max = {mean2d.x + x_extent, mean2d.y + y_extent};
+
+            float Bx_over_C = B * x_extent / C;
+            float By_over_A = B * y_extent / A;
+            bbox_argmin     = {mean2d.y + Bx_over_C, mean2d.x + By_over_A};
+            bbox_argmax     = {mean2d.y - Bx_over_C, mean2d.x - By_over_A};
+
+            float tile_size_f = (float)tile_size;
+            rect_min
+                = {max(0, min((int)tile_width, (int)(bbox_min.x / tile_size_f))),
+                   max(0, min((int)tile_height, (int)(bbox_min.y / tile_size_f)))};
+            rect_max
+                = {max(0, min((int)tile_width, (int)(bbox_max.x / tile_size_f + 1.f))),
+                   max(0, min((int)tile_height, (int)(bbox_max.y / tile_size_f + 1.f)))};
+
+            int y_span = rect_max.y - rect_min.y;
+            int x_span = rect_max.x - rect_min.x;
+            if(y_span * x_span == 0)
+            {
+                if(first_pass)
+                {
+                    tiles_per_gauss[idx] = 0;
+                }
+            }
+            else
+            {
+                isY = y_span < x_span;
+                if(isY)
+                {
+                    rect_min    = {rect_min.y, rect_min.x};
+                    rect_max    = {rect_max.y, rect_max.x};
+                    bbox_min    = {bbox_min.y, bbox_min.x};
+                    bbox_max    = {bbox_max.y, bbox_max.x};
+                    bbox_argmin = {bbox_argmin.y, bbox_argmin.x};
+                    bbox_argmax = {bbox_argmax.y, bbox_argmax.x};
+                }
+                my_walk  = true;
+                my_ncols = rect_max.x - rect_min.x;
+            }
+        }
+        const float BLOCK = (float)tile_size;
+
+        // Pass 2: this Gaussian's output slots, from the prefix sum of pass 1.
+        int64_t my_base  = 0;
+        int32_t my_slots = 0;
+        if(!first_pass && my_walk)
+        {
+            my_base  = (idx == 0) ? 0 : cum_tiles_per_gauss[idx - 1];
+            my_slots = static_cast<int32_t>(cum_tiles_per_gauss[idx] - my_base);
+        }
+        // Written by the whole wave (round >= 1) instead of by this lane (round 0).
+        const bool my_coop = my_walk && !first_pass && my_all_keys && my_slots >= GSPLAT_ISECT_WAVE_MIN_TILES;
+        uint32_t coop_mask = static_cast<uint32_t>(__ballot(my_coop));
+        const int n_rounds = 1 + static_cast<int>(__popc(coop_mask));
+
+        int32_t tiles_count = 0;       // pass 1
+        int64_t cur_idx     = my_base; // pass 2, round 0
+#    pragma unroll 1
+        for(int round = 0; round < n_rounds; ++round)
+        {
+            // Round 0: every lane walks its own Gaussian. Round r >= 1: every
+            // lane walks the columns of one large Gaussian; only the owning
+            // lane's registers hold that Gaussian, so only its column ranges
+            // are used, and all lanes write them.
+            const bool coop = round > 0; // wave-uniform
+            int src         = 0;
+            if(coop)
+            {
+                src        = __ffs(coop_mask) - 1;
+                coop_mask &= coop_mask - 1;
+            }
+            int32_t ncols         = my_coop ? 0 : my_ncols;
+            // The owner's data, the same in every lane.
+            int64_t src_base      = 0;
+            int64_t src_iid_enc   = 0;
+            int64_t src_depth_enc = 0;
+            int32_t src_slots     = 0;
+            int32_t src_flat      = 0;
+            int32_t src_u0        = 0;
+            bool src_isY          = false;
+            if(coop)
+            {
+                ncols         = isect_wave_read(my_ncols, src);
+                src_base      = isect_wave_read(my_base, src);
+                src_iid_enc   = isect_wave_read(iid_enc, src);
+                src_depth_enc = isect_wave_read(depth_id_enc, src);
+                src_slots     = isect_wave_read(my_slots, src);
+                src_flat      = isect_wave_read(static_cast<int32_t>(idx), src);
+                src_u0        = isect_wave_read(static_cast<int32_t>(rect_min.x), src);
+                src_isY       = isect_wave_read(static_cast<int32_t>(isY), src) != 0;
+            }
+            int32_t src_written = 0;
+
+            // From here to the column range: the statements of
+            // accutile_process_tiles, on this lane's own Gaussian.
+            float2 intersect_min_line, intersect_max_line;
+            float ellipse_min, ellipse_max;
+            float min_line, max_line;
+
+            intersect_max_line = {bbox_max.y, bbox_min.y};
+
+            min_line = rect_min.x * BLOCK;
+            if(bbox_min.x <= min_line)
+            {
+                intersect_min_line = accutile_ellipse_intersection(A, B, C, disc, t, mean2d, isY, min_line);
+            }
+            else
+            {
+                intersect_min_line = intersect_max_line;
+            }
+
+#    pragma unroll 1
+            for(int32_t j = 0; j < ncols; ++j)
+            {
+                const int u = rect_min.x + j;
+                max_line    = min_line + BLOCK;
+                if(max_line <= bbox_max.x)
+                {
+                    intersect_max_line = accutile_ellipse_intersection(A, B, C, disc, t, mean2d, isY, max_line);
+                }
+
+                if(min_line <= bbox_argmin.y && bbox_argmin.y < max_line)
+                {
+                    ellipse_min = bbox_min.y;
+                }
+                else
+                {
+                    ellipse_min = min(intersect_min_line.x, intersect_max_line.x);
+                }
+
+                if(min_line <= bbox_argmax.y && bbox_argmax.y < max_line)
+                {
+                    ellipse_max = bbox_max.y;
+                }
+                else
+                {
+                    ellipse_max = max(intersect_min_line.y, intersect_max_line.y);
+                }
+
+                int min_tile_v = max(rect_min.y, min(rect_max.y, (int)(ellipse_min / BLOCK)));
+                int max_tile_v = min(rect_max.y, max(rect_min.y, (int)(ellipse_max / BLOCK + 1)));
+
+                if(coop)
+                {
+                    // The owner's run [v0, v1) of this column, written by all lanes.
+                    const int32_t v0 = isect_wave_read(static_cast<int32_t>(min_tile_v), src);
+                    const int32_t v1 = isect_wave_read(static_cast<int32_t>(max_tile_v), src);
+                    const int32_t su = src_u0 + j;
+                    // Never past the Gaussian's slots, whatever the run says.
+                    const int32_t n  = min(max(0, v1 - v0), src_slots - src_written);
+#    pragma unroll 1
+                    for(int32_t k = lane; k < n; k += GSPLAT_WARP_SIZE)
+                    {
+                        const int v      = v0 + k;
+                        int64_t tile_id  = src_isY ? (int64_t)(su * tile_width + v) : (int64_t)(v * tile_width + su);
+                        const int64_t at = src_base + src_written + k;
+                        isect_ids[at]    = src_iid_enc | (tile_id << 32) | src_depth_enc;
+                        flatten_ids[at]  = src_flat;
+                    }
+                    src_written += n;
+                }
+                else if(first_pass && my_all_keys)
+                {
+                    // Every key passes the range test, so the column's count
+                    // is the length of its run.
+                    tiles_count += max(0, max_tile_v - min_tile_v);
+                }
+                else
+                {
+                    // The stock tile-by-tile loop.
+#    pragma unroll 1
+                    for(int v = min_tile_v; v < max_tile_v; v++)
+                    {
+                        int64_t tile_id  = isY ? (int64_t)(u * tile_width + v) : (int64_t)(v * tile_width + u);
+                        int64_t tile_key = iid * n_tiles + tile_id;
+                        if(tile_key < key_start || tile_key >= key_end)
+                        {
+                            continue;
+                        }
+                        ++tiles_count;
+
+                        if(!first_pass)
+                        {
+                            isect_ids[cur_idx]   = iid_enc | (tile_id << 32) | depth_id_enc;
+                            flatten_ids[cur_idx] = static_cast<int32_t>(idx);
+                            ++cur_idx;
+                        }
+                    }
+                }
+
+                intersect_min_line = intersect_max_line;
+                min_line           = max_line;
+            }
+        }
+
+        if(first_pass && my_walk)
+        {
+            tiles_per_gauss[idx] = tiles_count;
+        }
+    }
+    else
+    {
+        // AABB fallback: used when conics/opacities are not available (e.g. 2DGS).
+        // tile_min is inclusive, tile_max is exclusive
+        int2 tile_min = {0, 0}, tile_max = {0, 0};
+        const bool *mask_img = nullptr;
+        if(my_valid)
+        {
+            float tile_radius_x = radius_x / static_cast<float>(tile_size);
+            float tile_radius_y = radius_y / static_cast<float>(tile_size);
+            float tile_x        = mean2d.x / static_cast<float>(tile_size);
+            float tile_y        = mean2d.y / static_cast<float>(tile_size);
+
+            tile_min.x = min(max(0, (int32_t)floor(tile_x - tile_radius_x)), tile_width);
+            tile_min.y = min(max(0, (int32_t)floor(tile_y - tile_radius_y)), tile_height);
+            tile_max.x = min(max(0, (int32_t)ceil(tile_x + tile_radius_x)), tile_width);
+            tile_max.y = min(max(0, (int32_t)ceil(tile_y + tile_radius_y)), tile_height);
+
+            // Sparse path: restrict to caller-active tiles (see the stock kernel).
+            if(tile_mask != nullptr)
+            {
+                mask_img = tile_mask + iid * static_cast<int64_t>(tile_width) * tile_height;
+            }
+        }
+
+        if(first_pass)
+        {
+            if(my_valid)
+            {
+                int32_t count = 0;
+                for(int32_t i = tile_min.y; i < tile_max.y; ++i)
+                {
+                    TileColumnRange range
+                        = row_key_column_range(iid, i, tile_width, n_tiles, tile_min, tile_max, key_start, key_end);
+                    if(range.done)
+                    {
+                        break;
+                    }
+                    if(range.start < range.end)
+                    {
+                        if(mask_img == nullptr)
+                        {
+                            count += range.end - range.start;
+                        }
+                        else
+                        {
+                            for(int32_t j = range.start; j < range.end; ++j)
+                            {
+                                if(mask_img[i * tile_width + j])
+                                {
+                                    ++count;
+                                }
+                            }
+                        }
+                    }
+                }
+                tiles_per_gauss[idx] = count;
+            }
+        }
+        else
+        {
+            // The rectangle of this lane's Gaussian. It goes to the whole wave
+            // if it is large, unmasked and not clipped by the key range, i.e.
+            // exactly the rows x columns the stock loop below would write.
+            int32_t my_w    = 1;
+            int32_t my_cnt  = 0;
+            int64_t my_base = 0;
+            bool my_coop    = false;
+            if(my_valid)
+            {
+                my_base              = (idx == 0) ? 0 : cum_tiles_per_gauss[idx - 1];
+                const int32_t w      = tile_max.x - tile_min.x;
+                const int32_t h      = tile_max.y - tile_min.y;
+                const int64_t row0   = image_key0 + static_cast<int64_t>(tile_min.y) * tile_width;
+                const int64_t rowN   = image_key0 + static_cast<int64_t>(tile_max.y - 1) * tile_width;
+                const bool unclipped = row0 + tile_min.x >= key_start && rowN + tile_max.x <= key_end;
+                if(w > 0 && h > 0 && mask_img == nullptr && unclipped && w * h >= GSPLAT_ISECT_WAVE_MIN_TILES)
+                {
+                    my_coop = true;
+                    my_w    = w;
+                    my_cnt  = w * h;
+                }
+            }
+
+            if(my_valid && !my_coop)
+            {
+                // The stock loop.
+                int64_t cur_idx = my_base;
+                for(int32_t i = tile_min.y; i < tile_max.y; ++i)
+                {
+                    TileColumnRange range
+                        = row_key_column_range(iid, i, tile_width, n_tiles, tile_min, tile_max, key_start, key_end);
+                    if(range.done)
+                    {
+                        break;
+                    }
+                    if(range.start >= range.end)
+                    {
+                        continue;
+                    }
+                    for(int32_t j = range.start; j < range.end; ++j)
+                    {
+                        if(mask_img != nullptr && !mask_img[i * tile_width + j])
+                        {
+                            continue;
+                        }
+                        int64_t tile_id      = i * tile_width + j;
+                        // e.g. tile_n_bits = 22:
+                        // image id (10 bits) | tile id (22 bits) | depth (32 bits)
+                        isect_ids[cur_idx]   = iid_enc | (tile_id << 32) | depth_id_enc;
+                        // the flatten index in [I * N] or [nnz]
+                        flatten_ids[cur_idx] = static_cast<int32_t>(idx);
+                        ++cur_idx;
+                    }
+                }
+            }
+
+            // Large rectangles, one at a time, drained by all lanes. Entry k of
+            // a rectangle is row k / w, column k % w, the order of the stock loop.
+            uint32_t coop_mask = static_cast<uint32_t>(__ballot(my_coop));
+#    pragma unroll 1
+            while(coop_mask != 0)
+            {
+                const int src       = __ffs(coop_mask) - 1;
+                coop_mask          &= coop_mask - 1;
+                const int32_t cnt   = isect_wave_read(my_cnt, src);
+                const int32_t w     = isect_wave_read(my_w, src);
+                const int32_t ty    = isect_wave_read(static_cast<int32_t>(tile_min.y), src);
+                const int32_t tx    = isect_wave_read(static_cast<int32_t>(tile_min.x), src);
+                const int64_t base  = isect_wave_read(my_base, src);
+                const int64_t hdr   = isect_wave_read(iid_enc | depth_id_enc, src);
+                const int32_t sidx  = isect_wave_read(static_cast<int32_t>(idx), src);
+
+                // Walk (row, column) incrementally: one division per rectangle
+                // and lane, not one per entry.
+                int32_t r        = lane / w;
+                int32_t c        = lane - r * w;
+                const int32_t dr = GSPLAT_WARP_SIZE / w;
+                const int32_t dc = GSPLAT_WARP_SIZE - dr * w; // warp size % w
+#    pragma unroll 1
+                for(int32_t k = lane; k < cnt; k += GSPLAT_WARP_SIZE)
+                {
+                    const int64_t tile_id  = (ty + r) * tile_width + (tx + c);
+                    isect_ids[base + k]    = hdr | (tile_id << 32);
+                    flatten_ids[base + k]  = sidx;
+                    // dc < w and c < w, so one correction is enough
+                    r                     += dr;
+                    c                     += dc;
+                    if(c >= w)
+                    {
+                        c -= w;
+                        ++r;
+                    }
+                }
+            }
+        }
+    }
+}
+#else
 // ============================================================
 // Main intersection kernel
 // ============================================================
@@ -472,6 +988,7 @@ __global__ void intersect_tile_kernel(
         }
     }
 }
+#endif // wave32 intersection kernel
 
 void launch_intersect_tile_kernel(
     // inputs
