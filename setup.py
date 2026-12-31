@@ -606,6 +606,11 @@ def _make_rocm_extension(sources, extra_include_paths, params, gpu_archs):
     ]
     for arch in gpu_archs:
         hipcc_flags.append(f"--offload-arch={arch}")
+    # Gradient accumulation uses floating-point atomic adds. This asks for the
+    # native atomic instructions instead of compare-and-swap loops wherever the
+    # HIP headers or the compiler would otherwise choose the latter. With the
+    # ROCm 10.1 compiler the generated code is the same with and without it.
+    hipcc_flags += ["-munsafe-fp-atomics"]
     if WITH_SYMBOLS:
         hipcc_flags += ["-g", "-ggdb", "-O0"]
     else:
