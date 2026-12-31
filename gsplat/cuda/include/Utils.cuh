@@ -95,6 +95,17 @@ static_assert(
 #    ifndef GSPLAT_PROJ_BWD_DIRECT_WRITE
 #        define GSPLAT_PROJ_BWD_DIRECT_WRITE (GSPLAT_WARP_SIZE == 32)
 #    endif
+// rasterize_to_pixels_3dgs_fwd (RasterizeToPixels3DGSSerialBatchFwd.cu):
+// largest channel count that stores the per-tile Gaussian batch as two float4
+// per entry and reads entry t + 1 while entry t is being blended. 0 compiles
+// the stock batch layout only.
+#    ifndef GSPLAT_FWD_F4_MAXCDIM
+#        if GSPLAT_WARP_SIZE == 32
+#            define GSPLAT_FWD_F4_MAXCDIM 64
+#        else
+#            define GSPLAT_FWD_F4_MAXCDIM 0
+#        endif
+#    endif
 #endif
 
 namespace gsplat
