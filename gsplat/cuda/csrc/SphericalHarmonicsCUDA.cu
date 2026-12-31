@@ -908,6 +908,152 @@ __global__ void spherical_harmonics_bwd_kernel(
     }
 }
 
+#if defined(USE_ROCM) && GSPLAT_SH_BWD_ROW_KERNEL
+// The three channels of one coefficient, or of one color gradient, in one load.
+template<typename scalar_t, typename opmath_t>
+__device__ __forceinline__ void load_sh_channels(const scalar_t *__restrict__ src, opmath_t *dst)
+{
+    if constexpr(std::is_same_v<scalar_t, float>)
+    {
+        const vec3 v = glm::make_vec3(src);
+        dst[0]       = v.x;
+        dst[1]       = v.y;
+        dst[2]       = v.z;
+    }
+    else
+    {
+        dst[0] = static_cast<opmath_t>(src[0]);
+        dst[1] = static_cast<opmath_t>(src[1]);
+        dst[2] = static_cast<opmath_t>(src[2]);
+    }
+}
+
+// spherical_harmonics_bwd_kernel for dense input with masks and three-channel
+// coefficients, with one thread per coefficient row instead of one per
+// (row, channel).
+//
+// v_coeffs has to be zero on entry: a row that is masked in every image is not
+// written, and neither are the coefficients above the evaluated degree.
+//
+// The thread is the only writer of its Gaussian's v_means and v_viewdirs
+// entries, so the direction gradient needs no reduction across lanes and no
+// atomics.
+template<typename scalar_t, typename opmath_t, int DEGREE>
+__global__ void spherical_harmonics_bwd_rows_kernel(
+    const uint32_t B,
+    const uint32_t C,
+    const uint32_t N,
+    const uint32_t K,
+    const float *__restrict__ means,
+    const float *__restrict__ viewmats,
+    const float *__restrict__ camera_offsets,
+    const scalar_t *__restrict__ coeffs,   // [N, K, 3]
+    const bool *__restrict__ masks,        // [..., N]
+    const opmath_t *__restrict__ v_colors, // [..., N, 3]
+    scalar_t *__restrict__ v_coeffs,       // [N, K, 3] (coeff dtype), zero on entry
+    float *__restrict__ v_means,
+    float *__restrict__ v_viewdirs // [..., N, 3] optional
+)
+{
+    constexpr uint32_t D   = 3;
+    const int64_t coeff_id = cg::this_grid().thread_rank();
+    if(coeff_id >= N)
+    {
+        return;
+    }
+
+    const bool needs_dir = v_means != nullptr || v_viewdirs != nullptr;
+
+    constexpr int MAX_K = (DEGREE + 1) * (DEGREE + 1);
+    std::array<opmath_t, MAX_K> acc[D]{};
+    bool visible = false;
+
+    const scalar_t *coeffs_ptr = coeffs + coeff_id * K * D;
+    const uint32_t image_count = B * C;
+    for(uint32_t image_id = 0; image_id < image_count; ++image_id)
+    {
+        const int64_t output_id = static_cast<int64_t>(image_id) * N + coeff_id;
+        if(!masks[output_id])
+        {
+            continue;
+        }
+        visible = true;
+
+        const int64_t batch_id = image_id / C;
+        const float *mean      = means + (batch_id * N + coeff_id) * 3;
+        const vec3 dir         = view_direction_from_camera_data(mean, viewmats, camera_offsets, image_id);
+        opmath_t v_color[D];
+        load_sh_channels(v_colors + output_id * D, v_color);
+
+        // The color is linear in the coefficients, so the gradient of the three
+        // channels with respect to the direction equals that of one channel
+        // whose coefficients are the color-gradient-weighted sums below.
+        // Coefficient 0 does not depend on the direction.
+        opmath_t weighted[MAX_K] = {};
+        if(needs_dir)
+        {
+#    pragma unroll
+            for(int k = 1; k < MAX_K; ++k)
+            {
+                opmath_t channels[D];
+                load_sh_channels(coeffs_ptr + k * D, channels);
+                weighted[k] = channels[0] * v_color[0] + channels[1] * v_color[1] + channels[2] * v_color[2];
+            }
+        }
+
+        // One evaluation with a unit color gradient: `basis` receives the SH
+        // basis, v_dir the direction gradient of the weighted channel.
+        std::array<opmath_t, MAX_K> basis{};
+        const opmath_t unit = 1;
+        vec3 v_dir          = {0.f, 0.f, 0.f};
+        sh_coeffs_to_color_fast_vjp<opmath_t>(
+            DEGREE, 1, 0, dir, weighted, &unit, basis.data(), needs_dir ? &v_dir : nullptr
+        );
+#    pragma unroll
+        for(int k = 0; k < MAX_K; ++k)
+        {
+#    pragma unroll
+            for(uint32_t c = 0; c < D; ++c)
+            {
+                acc[c][k] += basis[k] * v_color[c];
+            }
+        }
+
+        if(v_means != nullptr)
+        {
+            float *v_mean  = v_means + (batch_id * N + coeff_id) * 3;
+            v_mean[0]     += v_dir.x;
+            v_mean[1]     += v_dir.y;
+            v_mean[2]     += v_dir.z;
+        }
+        if(v_viewdirs != nullptr)
+        {
+            float *v_dir_out  = v_viewdirs + output_id * 3;
+            v_dir_out[0]     += v_dir.x;
+            v_dir_out[1]     += v_dir.y;
+            v_dir_out[2]     += v_dir.z;
+        }
+    }
+    if(!visible)
+    {
+        return;
+    }
+
+    scalar_t *v_coeffs_ptr = v_coeffs + coeff_id * K * D;
+#    pragma unroll
+    for(int k = 0; k < MAX_K; ++k)
+    {
+        if(static_cast<uint32_t>(k) < K)
+        {
+#    pragma unroll
+            for(uint32_t c = 0; c < D; ++c)
+            {
+                v_coeffs_ptr[k * D + c] = static_cast<scalar_t>(acc[c][k]);
+            }
+        }
+    }
+}
+#endif // GSPLAT_SH_BWD_ROW_KERNEL
 void launch_spherical_harmonics_bwd_kernel(
     // inputs
     const uint32_t degrees_to_use,
@@ -964,6 +1110,16 @@ void launch_spherical_harmonics_bwd_kernel(
         camera_offsets = precompute_spherical_harmonics_camera_offsets(viewmats, viewmats_rs);
     }
 
+#if defined(USE_ROCM) && GSPLAT_SH_BWD_ROW_KERNEL
+    // Dense input with masks and three channels runs one thread per coefficient
+    // row. That kernel only writes the rows it evaluates, so v_coeffs, which the
+    // caller allocates uninitialized, is cleared first.
+    const bool use_row_kernel = D == 3 && masks.has_value() && !batch_ids.has_value();
+    if(use_row_kernel)
+    {
+        v_coeffs.zero_();
+    }
+#endif
     // Dispatch on the coeff dtype (fp16/fp32). v_coeffs is written in the coeff
     // dtype after fp32 register accumulation; v_colors uses opmath_t (float).
     AT_DISPATCH_V2(
@@ -980,6 +1136,31 @@ void launch_spherical_harmonics_bwd_kernel(
                     [&]<typename DegConst>()
                     {
                         constexpr int DEGREE = DegConst::value;
+#if defined(USE_ROCM) && GSPLAT_SH_BWD_ROW_KERNEL
+                        if(use_row_kernel)
+                        {
+                            const unsigned int row_blocks
+                                = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(coefficient_rows, threads));
+                            spherical_harmonics_bwd_rows_kernel<scalar_t, opmath_t, DEGREE>
+                                <<<row_blocks, threads, 0, stream>>>(
+                                    B,
+                                    C,
+                                    N,
+                                    K,
+                                    means.const_data_ptr<float>(),
+                                    viewmats.const_data_ptr<float>(),
+                                    camera_offsets.defined() ? camera_offsets.const_data_ptr<float>() : nullptr,
+                                    coeffs.const_data_ptr<scalar_t>(),
+                                    masks_ptr,
+                                    v_colors_ptr,
+                                    v_coeffs.data_ptr<scalar_t>(),
+                                    v_means.has_value() ? v_means.value().data_ptr<float>() : nullptr,
+                                    needs_v_viewdirs ? v_viewdirs.data_ptr<float>() : nullptr
+                                );
+                            C10_CUDA_KERNEL_LAUNCH_CHECK();
+                            return;
+                        }
+#endif
                         spherical_harmonics_bwd_kernel<scalar_t, opmath_t, DEGREE><<<blocks, threads, 0, stream>>>(
                             0,
                             coefficient_rows,

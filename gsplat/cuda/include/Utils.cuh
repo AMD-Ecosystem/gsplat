@@ -77,6 +77,17 @@ static_assert(
 #    ifndef GSPLAT_ISECT_WAVE_MIN_TILES
 #        define GSPLAT_ISECT_WAVE_MIN_TILES 64
 #    endif
+// The switches below default to on for wave32 targets only; a wave64 build
+// compiles the stock kernels unless they are set explicitly.
+//
+// spherical_harmonics_bwd (SphericalHarmonicsCUDA.cu): 1 handles dense input
+// with masks and three-channel coefficients with one thread per coefficient row
+// that writes only the rows it evaluates, after v_coeffs has been cleared with
+// a fill. 0 always uses the stock kernel, one thread per (row, channel), which
+// also writes the zeros of masked rows.
+#    ifndef GSPLAT_SH_BWD_ROW_KERNEL
+#        define GSPLAT_SH_BWD_ROW_KERNEL (GSPLAT_WARP_SIZE == 32)
+#    endif
 #endif
 
 namespace gsplat
