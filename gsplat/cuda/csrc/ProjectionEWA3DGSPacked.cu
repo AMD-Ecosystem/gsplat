@@ -627,6 +627,45 @@ __global__ void projection_ewa_3dgs_packed_bwd_kernel(
         // #if __CUDA_ARCH__ >= 700
         // write out results with warp-level reduction
         #if USE_ROCM
+#        if GSPLAT_PROJ_BWD_DIRECT_WRITE
+        // Every lane adds its own gradient atomically; lanes that share a gid
+        // (gid = gaussian_ids[idx] is data dependent) are combined by the
+        // atomics instead of a labeled reduction in front of them.
+        if(v_means != nullptr)
+        {
+            scalar_t *p = v_means + bid * N * 3 + gid * 3;
+            unsafeAtomicAdd(p, static_cast<scalar_t>(v_mean.x));
+            unsafeAtomicAdd(p + 1, static_cast<scalar_t>(v_mean.y));
+            unsafeAtomicAdd(p + 2, static_cast<scalar_t>(v_mean.z));
+        }
+        if(v_covars != nullptr)
+        {
+            scalar_t *p = v_covars + bid * N * 6 + gid * 6;
+            unsafeAtomicAdd(p, static_cast<scalar_t>(v_covar[0][0]));
+            unsafeAtomicAdd(p + 1, static_cast<scalar_t>(v_covar[0][1] + v_covar[1][0]));
+            unsafeAtomicAdd(p + 2, static_cast<scalar_t>(v_covar[0][2] + v_covar[2][0]));
+            unsafeAtomicAdd(p + 3, static_cast<scalar_t>(v_covar[1][1]));
+            unsafeAtomicAdd(p + 4, static_cast<scalar_t>(v_covar[1][2] + v_covar[2][1]));
+            unsafeAtomicAdd(p + 5, static_cast<scalar_t>(v_covar[2][2]));
+        }
+        else
+        {
+            vec4 v_quat(0.f);
+            vec3 v_scale(0.f);
+            mat3 rotmat = quat_to_rotmat(quat);
+            quat_scale_to_covar_vjp(quat, scale, rotmat, v_covar, v_quat, v_scale);
+
+            scalar_t *pq = v_quats + bid * N * 4 + gid * 4;
+            scalar_t *ps = v_scales + bid * N * 3 + gid * 3;
+            unsafeAtomicAdd(pq, static_cast<scalar_t>(v_quat.x));
+            unsafeAtomicAdd(pq + 1, static_cast<scalar_t>(v_quat.y));
+            unsafeAtomicAdd(pq + 2, static_cast<scalar_t>(v_quat.z));
+            unsafeAtomicAdd(pq + 3, static_cast<scalar_t>(v_quat.w));
+            unsafeAtomicAdd(ps, static_cast<scalar_t>(v_scale.x));
+            unsafeAtomicAdd(ps + 1, static_cast<scalar_t>(v_scale.y));
+            unsafeAtomicAdd(ps + 2, static_cast<scalar_t>(v_scale.z));
+        }
+#        else
         if(v_means != nullptr)
         {
             manual_dynamic_reduce_sum_vec3(v_mean, gid, warp_thread_id, warp_active_mask);
@@ -710,6 +749,7 @@ __global__ void projection_ewa_3dgs_packed_bwd_kernel(
                 unsafeAtomicAdd(target_v_scales_ptr + 2, static_cast<scalar_t>(v_scale.z));
             }
         }
+#        endif
         #else
         auto warp_group_g = cg::labeled_partition(warp, gid);
         if(v_means != nullptr)

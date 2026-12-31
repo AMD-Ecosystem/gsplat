@@ -380,6 +380,31 @@ void launch_projection_ewa_3dgs_fused_fwd_kernels(
     merge_streams();
 }
 
+#    if defined(USE_ROCM) && GSPLAT_PROJ_BWD_DIRECT_WRITE
+// Writes n gradient components of one Gaussian. The gradient buffers are zero
+// when the kernel starts, so a thread that is the only writer of dst in the
+// launch stores its values; otherwise they are added atomically.
+template<typename scalar_t, int n>
+__device__ __forceinline__ void write_projection_gradient(scalar_t *dst, const float (&g)[n], const bool sole_writer)
+{
+    if(sole_writer)
+    {
+#        pragma unroll
+        for(int i = 0; i < n; ++i)
+        {
+            dst[i] = static_cast<scalar_t>(g[i]);
+        }
+    }
+    else
+    {
+#        pragma unroll
+        for(int i = 0; i < n; ++i)
+        {
+            unsafeAtomicAdd(dst + i, static_cast<scalar_t>(g[i]));
+        }
+    }
+}
+#    endif
 template<typename scalar_t>
 __global__ void projection_ewa_3dgs_fused_bwd_kernel(
     const int64_t gaussian_offset,
@@ -584,6 +609,42 @@ __global__ void projection_ewa_3dgs_fused_bwd_kernel(
     unsigned long long warp_active_mask = __activemask();
 
     #if USE_ROCM
+#        if GSPLAT_PROJ_BWD_DIRECT_WRITE
+    // Every thread writes its own gradient. With one camera no other thread of
+    // the launch handles this Gaussian and the values are stored; otherwise the
+    // atomic adds combine the cameras, with no labeled reduction in front of
+    // them. v_viewmats below keeps its reduction: it is labeled by cid, which
+    // most lanes of a wave share.
+    const bool sole_writer = (C == 1);
+    if(v_means != nullptr)
+    {
+        const float g[3] = {v_mean.x, v_mean.y, v_mean.z};
+        write_projection_gradient(v_means + bid * N * 3 + gid * 3, g, sole_writer);
+    }
+    if(v_covars != nullptr)
+    {
+        const float g[6]
+            = {v_covar[0][0],
+               v_covar[0][1] + v_covar[1][0],
+               v_covar[0][2] + v_covar[2][0],
+               v_covar[1][1],
+               v_covar[1][2] + v_covar[2][1],
+               v_covar[2][2]};
+        write_projection_gradient(v_covars + bid * N * 6 + gid * 6, g, sole_writer);
+    }
+    else
+    {
+        vec4 v_quat(0.f);
+        vec3 v_scale(0.f);
+        mat3 rotmat = quat_to_rotmat(quat);
+        quat_scale_to_covar_vjp(quat, scale, rotmat, v_covar, v_quat, v_scale);
+
+        const float gq[4] = {v_quat.x, v_quat.y, v_quat.z, v_quat.w};
+        const float gs[3] = {v_scale.x, v_scale.y, v_scale.z};
+        write_projection_gradient(v_quats + bid * N * 4 + gid * 4, gq, sole_writer);
+        write_projection_gradient(v_scales + bid * N * 3 + gid * 3, gs, sole_writer);
+    }
+#        else
     if(v_means != nullptr)
     {
         manual_dynamic_reduce_sum_vec3(v_mean, gid, warp_thread_id, warp_active_mask);
@@ -666,6 +727,7 @@ __global__ void projection_ewa_3dgs_fused_bwd_kernel(
             unsafeAtomicAdd(target_v_scales_ptr + 2, static_cast<scalar_t>(v_scale.z));
         }
     }
+#        endif
     #else
     auto warp_group_g = cg::labeled_partition(warp, gid);
     if(v_means != nullptr)

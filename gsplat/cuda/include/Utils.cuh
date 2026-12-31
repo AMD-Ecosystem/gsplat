@@ -88,6 +88,13 @@ static_assert(
 #    ifndef GSPLAT_SH_BWD_ROW_KERNEL
 #        define GSPLAT_SH_BWD_ROW_KERNEL (GSPLAT_WARP_SIZE == 32)
 #    endif
+// projection_ewa_3dgs_{fused,packed}_bwd: 1 has every thread write its
+// per-Gaussian gradients itself (a store when it is the only writer, else
+// atomic adds). 0 compiles the stock write-out, a labeled warp reduction with
+// leader election in front of the atomic adds.
+#    ifndef GSPLAT_PROJ_BWD_DIRECT_WRITE
+#        define GSPLAT_PROJ_BWD_DIRECT_WRITE (GSPLAT_WARP_SIZE == 32)
+#    endif
 #endif
 
 namespace gsplat
