@@ -246,13 +246,21 @@ devices when it is unset.
   `v_quats` of Gaussians with a scale below about 3e-4 lose accuracy on gfx1250
   and 16 `test_rasterize_to_pixels_eval3d` cases fail. The cost is about 2% on
   the eval3d forward pass and nothing measurable on the backward pass.
+- `intersect_tile_kernel` has a wave32 version. The stock kernel gives every
+  Gaussian one thread that walks all of its tiles, so one Gaussian that covers
+  the image keeps its whole wave waiting. On wave32 the counting pass takes a
+  column of tiles in one step, and in the writing pass a Gaussian with 64 or
+  more tile intersections is written by all 32 lanes of its wave. The output is
+  the same, entry for entry. The limit is `GSPLAT_ISECT_WAVE_MIN_TILES`;
+  `GSPLAT_EXTRA_DEFINES="GSPLAT_ISECT_WAVE_MIN_TILES=0"` builds the stock
+  kernel.
 
 **Expected result** (MI455X, ROCm 10.1.0 / torch 2.14.0+rocm10.1.0, with
 `nerfacc`, `scipy` and the example trainer's requirements installed):
 
 - Build: wheel and all JIT/experimental extensions compile with 0 errors
   (about 18 minutes for the wheel with `MAX_JOBS=64`).
-- Tests: **2702 passed, 133 skipped, 8 xfailed, 5 xpassed, 3 failed** (about
+- Tests: **2716 passed, 133 skipped, 8 xfailed, 5 xpassed, 3 failed** (about
   6 minutes). The 3 failures are:
   - `test_basic.py::test_projection[batch_dims1-True-True-pinhole]` and
     `[batch_dims2-True-True-pinhole]`: one `v_quats` element out of 676,894,
@@ -263,23 +271,39 @@ devices when it is unset.
   `test_rasterize_to_pixels_eval3d[...-pinhole-8]` cases.
 
 **Training benchmark.** Mip-NeRF 360 `stump`, `examples/simple_trainer.py
-default --data_factor 4`, 30,000 steps, two runs per tile size. The trainer has
-no tile-size option; the `tile_size=8` rows override the library default.
+default --data_factor 4`, 30,000 steps, three runs per tile size. The trainer
+has no tile-size option; the `tile_size=8` rows override the library default.
 
 | `tile_size` | Training | PSNR | SSIM | LPIPS | Render | Gaussians |
 |---|---|---|---|---|---|---|
-| 16 (default) | 223 s, 222 s | 26.85, 26.91 | 0.782, 0.782 | 0.145, 0.144 | 2.44, 2.39 ms/image | 4.67 M, 4.75 M |
-| 8 | 218 s, 217 s | 26.90, 26.88 | 0.782, 0.783 | 0.144, 0.144 | 2.80, 2.71 ms/image | 4.59 M, 4.63 M |
+| 16 (default) | 241 s, 243 s, 241 s | 26.89, 26.90, 26.86 | 0.782, 0.781, 0.782 | 0.144, 0.145, 0.145 | 2.50, 2.50, 2.52 ms/image | 4.73 M, 4.82 M, 4.71 M |
+| 8 | 221 s, 220 s, 223 s | 26.89, 26.92, 26.85 | 0.782, 0.783, 0.782 | 0.145, 0.144, 0.143 | 2.29, 2.24, 2.32 ms/image | 4.65 M, 4.51 M, 4.73 M |
 
 The number of Gaussians differs from run to run because densification is not
-deterministic. On a trained model (4.67 M Gaussians, 1244x825) `tile_size=8`
-halves the backward rasterizer (1.54 ms to 0.81 ms) and shortens the forward
-(0.69 ms to 0.41 ms), but tile intersection grows from 0.22 ms to 0.81 ms, and
-rendering is 13 to 15% slower. The default therefore stays at 16.
+deterministic. With the stock intersection kernel, one run per tile size in the
+same session took 240 s and 2.56 ms/image at `tile_size=16`, and 232 s and
+2.95 ms/image at 8.
+
+On a trained model (4.67 M Gaussians, 1244x825), one training step:
+
+| Kernel | `tile_size=16` | `tile_size=8` |
+|---|---|---|
+| Backward rasterizer | 1.83 ms | 0.93 ms |
+| Forward rasterizer | 0.74 ms | 0.46 ms |
+| Tile intersection, both passes | 0.05 ms (stock kernel: 0.22 ms) | 0.10 ms (stock kernel: 0.80 ms) |
+
+`tile_size=8` is the faster setting on MI455X for this scene, by 8% in training
+and by 9% in rendering. The library default is 16 on every GPU.
+
+Compare timings of one session only. An earlier session on the same GPU, with
+the stock intersection kernel and otherwise the same kernels, took 6 to 8% less
+time than the stock-kernel runs above (223 s and 222 s at `tile_size=16`, 218 s
+and 217 s at 8).
 
 **Fast math.** `ROCM_FAST_MATH=1` at build time adds `-ffast-math`. It is off
-by default. On MI455X it does not change the `stump` numbers (224 s, 223 s
-training; 2.45, 2.39 ms/image), and the test suite goes from 3 failures to 14.
+by default. On MI455X it did not change the `stump` timings at `tile_size=16`
+(224 s and 223 s, against 223 s and 222 s in the same session), and the test
+suite goes from 3 failures to 14.
 
 ---
 
