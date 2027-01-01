@@ -38,6 +38,17 @@ using SupportedChannels = dispatch::IntParam<GSPLAT_NUM_CHANNELS>;
 // Forward
 ////////////////////////////////////////////////////////////////
 
+#    if defined(USE_ROCM) && GSPLAT_FWD_F4_MAXCDIM > 0
+// Shared memory of one block. Up to GSPLAT_FWD_F4_MAXCDIM channels the batch is
+// stored as two float4 per Gaussian, {x, y, opacity, id} and {conic, unused},
+// with one spare entry so that reading entry t + 1 stays inside the allocation.
+template<uint32_t CDIM, uint32_t CTA_SIZE>
+constexpr int64_t rasterize_fwd_batch_bytes()
+{
+    return CDIM <= GSPLAT_FWD_F4_MAXCDIM ? (2 * CTA_SIZE + 2) * sizeof(float4)
+                                         : CTA_SIZE * (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3));
+}
+#    endif
 template<uint32_t CDIM, uint32_t TILE_SIZE, uint32_t CTA_SIZE>
 __global__ void __launch_bounds__(CTA_SIZE) rasterize_to_pixels_3dgs_fwd_kernel(
     const uint32_t N,
@@ -167,8 +178,15 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_to_pixels_3dgs_fwd_kernel(
                                   : isect_offsets[tile_id + 1];
     const int64_t num_batches = (range_end - range_start + BATCH_SIZE - 1) / BATCH_SIZE;
 
+#    if defined(USE_ROCM) && GSPLAT_FWD_F4_MAXCDIM > 0
+    constexpr bool F4_BATCH = CDIM <= GSPLAT_FWD_F4_MAXCDIM;
+    extern __shared__ __align__(16) float4 s[];
+    float4 *entry_batch = s;                              // [2 * BATCH_SIZE + 2] when F4_BATCH
+    int32_t *id_batch   = reinterpret_cast<int32_t *>(s); // [BATCH_SIZE]
+#    else
     extern __shared__ int s[];
     int32_t *id_batch      = (int32_t *)s;                                            // [BATCH_SIZE]
+#    endif
     vec3 *xy_opacity_batch = reinterpret_cast<vec3 *>(&id_batch[BATCH_SIZE]);         // [BATCH_SIZE]
     vec3 *conic_batch      = reinterpret_cast<vec3 *>(&xy_opacity_batch[BATCH_SIZE]); // [BATCH_SIZE]
 
@@ -200,12 +218,27 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_to_pixels_3dgs_fwd_kernel(
         const int64_t idx          = batch_start + tid; // index of gaussian to load
         if(idx < range_end)
         {
+#    if defined(USE_ROCM) && GSPLAT_FWD_F4_MAXCDIM > 0
+            if constexpr(F4_BATCH)
+            {
+                const int32_t g          = flatten_ids[idx];
+                const vec2 xy            = means2d[g];
+                const vec3 conic         = conics[g];
+                entry_batch[2 * tid]     = make_float4(xy.x, xy.y, opacities[g], __int_as_float(g));
+                entry_batch[2 * tid + 1] = make_float4(conic.x, conic.y, conic.z, 0.0f);
+            }
+            else
+            { // stock layout, closed below
+#    endif
             const int32_t g       = flatten_ids[idx]; // flatten index in [I * N] or [nnz]
             id_batch[tid]         = g;
             const vec2 xy         = means2d[g];
             const float opac      = opacities[g];
             xy_opacity_batch[tid] = {xy.x, xy.y, opac};
             conic_batch[tid]      = conics[g];
+#    if defined(USE_ROCM) && GSPLAT_FWD_F4_MAXCDIM > 0
+            } // stock layout
+#    endif
         }
 
         // wait for other threads to collect the gaussians in batch. A CTA
@@ -222,10 +255,39 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_to_pixels_3dgs_fwd_kernel(
         // process gaussians in the current batch
         const int64_t remaining   = range_end - batch_start;
         const uint32_t batch_size = static_cast<uint32_t>(remaining < BATCH_SIZE ? remaining : BATCH_SIZE);
+#    if defined(USE_ROCM) && GSPLAT_FWD_F4_MAXCDIM > 0
+        // Entry t is blended from registers while entry t + 1 is read.
+        float4 next0 = {}, next1 = {};
+        if constexpr(F4_BATCH)
+        {
+            next0 = entry_batch[0];
+            next1 = entry_batch[1];
+        }
+#    endif
         for(uint32_t t = 0; (t < batch_size) && (done_mask != ALL_DONE); ++t)
         {
+#    if defined(USE_ROCM) && GSPLAT_FWD_F4_MAXCDIM > 0
+            vec3 conic, xy_opac;
+            int32_t entry_id = 0;
+            if constexpr(F4_BATCH)
+            {
+                const float4 entry0 = next0;
+                const float4 entry1 = next1;
+                next0               = entry_batch[2 * t + 2];
+                next1               = entry_batch[2 * t + 3];
+                xy_opac             = {entry0.x, entry0.y, entry0.z};
+                conic               = {entry1.x, entry1.y, entry1.z};
+                entry_id            = __float_as_int(entry0.w);
+            }
+            else
+            {
+                conic   = conic_batch[t];
+                xy_opac = xy_opacity_batch[t];
+            }
+#    else
             const vec3 conic   = conic_batch[t];
             const vec3 xy_opac = xy_opacity_batch[t];
+#    endif
             const float opac   = xy_opac.z;
             const float dx     = xy_opac.x - px;
 
@@ -252,7 +314,11 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_to_pixels_3dgs_fwd_kernel(
                     continue;
                 }
 
+#    if defined(USE_ROCM) && GSPLAT_FWD_F4_MAXCDIM > 0
+                const int32_t g = F4_BATCH ? entry_id : id_batch[t];
+#    else
                 const int32_t g    = id_batch[t];
+#    endif
                 const float vis    = alpha * T[p];
                 const float *c_ptr = colors + g * CDIM;
 #    pragma unroll
@@ -345,7 +411,11 @@ void launch_rasterize_to_pixels_3dgs_fwd_kernel(
         auto launch_variant = [&]<uint32_t TILE_SIZE, uint32_t CTA_SIZE>()
         {
             const dim3 threads       = dim3{CTA_SIZE, 1, 1};
+#    if defined(USE_ROCM) && GSPLAT_FWD_F4_MAXCDIM > 0
+            const int64_t shmem_size = rasterize_fwd_batch_bytes<CDIM, CTA_SIZE>();
+#    else
             const int64_t shmem_size = CTA_SIZE * (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3));
+#    endif
 
 #    ifndef USE_ROCM
             if(cudaFuncSetAttribute(
@@ -487,7 +557,11 @@ void launch_rasterize_to_pixels_3dgs_fwd_kernels(
         auto launch_variant = [&]<uint32_t TILE_SIZE, uint32_t CTA_SIZE>()
         {
             const dim3 threads       = dim3{CTA_SIZE, 1, 1};
+#    if defined(USE_ROCM) && GSPLAT_FWD_F4_MAXCDIM > 0
+            const int64_t shmem_size = rasterize_fwd_batch_bytes<CDIM, CTA_SIZE>();
+#    else
             const int64_t shmem_size = CTA_SIZE * (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3));
+#    endif
 
             const float *bg_ptr   = backgrounds.has_value() ? backgrounds.value().const_data_ptr<float>() : nullptr;
             const bool *masks_ptr = masks.has_value() ? masks.value().const_data_ptr<bool>() : nullptr;

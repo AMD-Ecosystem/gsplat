@@ -72,6 +72,8 @@ IS_ROCM = (
 WITH_SYMBOLS = os.getenv("WITH_SYMBOLS", "0") == "1"
 LINE_INFO = os.getenv("LINE_INFO", "0") == "1"
 ENABLE_TEST_COVERAGE = os.getenv("ENABLE_TEST_COVERAGE", "0") == "1"
+# Opt-in, off by default (see _make_rocm_extension).
+ROCM_FAST_MATH = os.getenv("ROCM_FAST_MATH", "0") == "1"
 
 def _find_rocm_sdk_in_site_packages():
     for sp in site.getsitepackages() + [site.getusersitepackages()]:
@@ -549,7 +551,7 @@ def _filter_rocm_host_flags(cflags):
     return out
 
 
-def _make_rocm_extension(sources, extra_include_paths, params):
+def _make_rocm_extension(sources, extra_include_paths, params, gpu_archs):
     """Build gsplat.csrc with upstream sources and ROCm/HIP compile flags."""
     import torch
     from torch.utils.cpp_extension import CUDAExtension
@@ -564,9 +566,12 @@ def _make_rocm_extension(sources, extra_include_paths, params):
         [rocm_bin, rocm_llvm_bin, os.environ.get("PATH", "")]
     )
     rocm_lib = osp.join(rocm_home, "lib")
-    gpu_archs = get_rocm_archs()
     print(f"ROCm SDK root: {rocm_home}")
     print(f"GPU architectures: {gpu_archs}")
+    print(
+        "Wavefront width flag: "
+        + next(f for f in params.extra_cflags if f.startswith("-DGSPLAT_WARP_SIZE="))
+    )
 
     undef_macros = []
     define_macros = []
@@ -601,6 +606,11 @@ def _make_rocm_extension(sources, extra_include_paths, params):
     ]
     for arch in gpu_archs:
         hipcc_flags.append(f"--offload-arch={arch}")
+    # Gradient accumulation uses floating-point atomic adds. This asks for the
+    # native atomic instructions instead of compare-and-swap loops wherever the
+    # HIP headers or the compiler would otherwise choose the latter. With the
+    # ROCm 10.1 compiler the generated code is the same with and without it.
+    hipcc_flags += ["-munsafe-fp-atomics"]
     if WITH_SYMBOLS:
         hipcc_flags += ["-g", "-ggdb", "-O0"]
     else:
@@ -609,6 +619,16 @@ def _make_rocm_extension(sources, extra_include_paths, params):
         hipcc_flags += ["-Wno-pass-failed"]
     if LINE_INFO:
         hipcc_flags += ["-gline-tables-only"]
+    if ROCM_FAST_MATH:
+        # The CUDA build uses nvcc -use_fast_math; the HIP build drops it (see
+        # _filter_rocm_host_flags), so e.g. 1.0f / x is a full IEEE division
+        # instead of one v_rcp_f32. -ffast-math is broader than nvcc's flag
+        # (it also assumes no NaN/Inf), hence opt-in.
+        hipcc_flags += ["-ffast-math"]
+    # e.g. GSPLAT_EXTRA_DEFINES="GSPLAT_BS32_MULTITILE_MAXCDIM=0" (see Utils.cuh)
+    for _define in os.getenv("GSPLAT_EXTRA_DEFINES", "").split():
+        cxx_flags.append(f"-D{_define}")
+        hipcc_flags.append(f"-D{_define}")
     # ROCm's clang defaults to the newest installed gcc libstdc++. gcc-14's
     # <format> pulls in bits/unicode.h, which has a libstdc++ bug (`++this;`
     # instead of `++*this;`) that clang rejects but g++ tolerates. Pin clang to
@@ -726,12 +746,19 @@ def get_extensions():
     gsplat_build = _load_build_module(
         "gsplat_cuda_build", os.path.join("gsplat", "cuda", "build.py")
     )
-    params = gsplat_build.get_build_parameters()
+    # On ROCm the wavefront width (GSPLAT_WARP_SIZE) is derived from the same
+    # offload architectures that are handed to hipcc below.
+    rocm_archs = get_rocm_archs() if IS_ROCM else None
+    params = gsplat_build.get_build_parameters(rocm_archs=rocm_archs)
     sources = [os.path.relpath(s, setup_dir) for s in params.sources]
 
     if IS_ROCM:
         _patch_compiler_abi_check()
-        return [_make_rocm_extension(sources, params.extra_include_paths, params)]
+        return [
+            _make_rocm_extension(
+                sources, params.extra_include_paths, params, rocm_archs
+            )
+        ]
 
     gsplat_ext = CUDAExtension(
         "gsplat.csrc",

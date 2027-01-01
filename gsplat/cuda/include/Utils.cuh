@@ -44,6 +44,70 @@
 #include <tuple>
 #include <type_traits>
 
+#if defined(USE_ROCM) && defined(__HIP_DEVICE_COMPILE__) && !defined(__SPIRV__)
+// GSPLAT_WARP_SIZE comes from the build system (see Common.h); make sure it is
+// the wavefront width of the GPU this translation unit is being compiled for.
+static_assert(
+    GSPLAT_WARP_SIZE == ::rocprim::arch::wavefront::min_size(),
+    "GSPLAT_WARP_SIZE does not match the wavefront width of the --offload-arch target"
+);
+#endif
+
+// ---------------------------------------------------------------------------
+// ROCm build-time tuning knobs. Override with e.g.
+//   GSPLAT_EXTRA_DEFINES="GSPLAT_BS32_MULTITILE_MAXCDIM=0" python setup.py ...
+// ---------------------------------------------------------------------------
+#ifdef USE_ROCM
+// Largest CDIM handled by the wave32 multi-tile backward kernel in
+// RasterizeToPixels3DGSSerialBatchBwd.cu (tile_size == 8). Bounded by register
+// pressure (VGPRs ~69 + 5 * CDIM), not LDS; the hard ceiling is 24, where the
+// kernel's static_assert(NGRAD <= 32) fails. 0 disables the kernel.
+#    ifndef GSPLAT_BS32_MULTITILE_MAXCDIM
+#        define GSPLAT_BS32_MULTITILE_MAXCDIM 16
+#    endif
+// Threads per multi-tile workgroup: 4 wave32 waves, one 8x8 tile each. Keep it
+// a multiple of 4 waves (one per gfx1250 WGP SIMD32) so the register limit, not
+// the workgroup-slot limit, decides how many waves are resident.
+#    ifndef GSPLAT_BS32_MULTITILE_THREADS
+#        define GSPLAT_BS32_MULTITILE_THREADS 128
+#    endif
+// wave32 intersect_tile_kernel (IntersectTile.cu): in the emit pass, a Gaussian
+// with at least this many tile intersections is written by all 32 lanes of its
+// wave instead of by its own lane alone. 0 compiles the stock kernel.
+#    ifndef GSPLAT_ISECT_WAVE_MIN_TILES
+#        define GSPLAT_ISECT_WAVE_MIN_TILES 64
+#    endif
+// The two switches below are on for every ROCm target; 0 compiles the stock
+// kernels.
+//
+// spherical_harmonics_bwd (SphericalHarmonicsCUDA.cu): 1 handles dense input
+// with masks and three-channel coefficients with one thread per coefficient row
+// that writes only the rows it evaluates, after v_coeffs has been cleared with
+// a fill. 0 always uses the stock kernel, one thread per (row, channel), which
+// also writes the zeros of masked rows.
+#    ifndef GSPLAT_SH_BWD_ROW_KERNEL
+#        define GSPLAT_SH_BWD_ROW_KERNEL 1
+#    endif
+// projection_ewa_3dgs_{fused,packed}_bwd: 1 has every thread write its
+// per-Gaussian gradients itself (a store when it is the only writer, else
+// atomic adds). 0 compiles the stock write-out, a labeled warp reduction with
+// leader election in front of the atomic adds.
+#    ifndef GSPLAT_PROJ_BWD_DIRECT_WRITE
+#        define GSPLAT_PROJ_BWD_DIRECT_WRITE 1
+#    endif
+// rasterize_to_pixels_3dgs_fwd (RasterizeToPixels3DGSSerialBatchFwd.cu):
+// largest channel count that stores the per-tile Gaussian batch as two float4
+// per entry and reads entry t + 1 while entry t is being blended. 0 compiles
+// the stock batch layout only, which is the default for wave64 targets.
+#    ifndef GSPLAT_FWD_F4_MAXCDIM
+#        if GSPLAT_WARP_SIZE == 32
+#            define GSPLAT_FWD_F4_MAXCDIM 64
+#        else
+#            define GSPLAT_FWD_F4_MAXCDIM 0
+#        endif
+#    endif
+#endif
+
 namespace gsplat
 {
 #if defined(__CUDACC__) || defined(__HIP__)
@@ -251,7 +315,7 @@ inline __device__ int32_t reduce_max_shuffle(int32_t val) {
     const unsigned long long mask = 0xFFFFFFFFFFFFFFFFULL;
 
     #pragma unroll
-    for (int offset = 32; offset > 0; offset /= 2) {
+    for (int offset = GSPLAT_WARP_SIZE / 2; offset > 0; offset /= 2) {
         val = max(val, __shfl_down_sync(mask, val, offset));
     }
     
@@ -263,7 +327,7 @@ inline __device__ void manual_warpSum(float& val) {
     unsigned long long warp_mask = __activemask();
       
     // Perform warp-level sum  
-    for (int offset = 32 ; offset > 0; offset /= 2) {  
+    for (int offset = GSPLAT_WARP_SIZE / 2; offset > 0; offset /= 2) {  
         float other = __shfl_down_sync(warp_mask, val, offset);  
         val += other;  
     }  
@@ -325,10 +389,69 @@ inline __device__ void manual_warpSum(float val[N]) {
     }  
 }
 
-template<int LOGICAL_WARP_SIZE = 64>
+#if GSPLAT_WARP_SIZE == 32
+// ---------------------------------------------------------------------------
+// Pure-VALU 32-lane all-reduce (sum) for wave32 (gfx1250). rocprim's
+// warp_reduce<float,32> lowers the cross-16 step to LDS-unit ops that dominate
+// the SQ_WAIT_INST_LDS stall in the 3DGS backward. gfx1250 dropped the CDNA
+// cross-16 DPP modes, so we keep the intra-16 reduction on the DPP row_shr
+// ladder and do the cross-16 combine + broadcast with readlane (VALU, no LDS).
+// ---------------------------------------------------------------------------
+template<int DPP_CTRL>
+__device__ __forceinline__ float dpp_row_shr_add(float v) {
+    int a = __float_as_int(v);
+    // dpp_ctrl / row_mask / bank_mask / bound_ctrl must all be compile-time constants.
+    int t = __builtin_amdgcn_update_dpp(a, a, DPP_CTRL, 0xf, 0xf, false);
+    return v + __int_as_float(t);
+}
+
+__device__ __forceinline__ float dpp_permlane_warpSum32(float v) {
+    // row_shr accumulates each 16-lane row's sum into that row's HIGHEST lane:
+    // after the ladder lane 15 = sum(0..15) and lane 31 = sum(16..31).
+    v = dpp_row_shr_add<0x118>(v); // row_shr:8
+    v = dpp_row_shr_add<0x114>(v); // row_shr:4
+    v = dpp_row_shr_add<0x112>(v); // row_shr:2
+    v = dpp_row_shr_add<0x111>(v); // row_shr:1
+    int vi = __float_as_int(v);
+    float lo = __int_as_float(__builtin_amdgcn_readlane(vi, 15)); // sum(0..15)
+    float hi = __int_as_float(__builtin_amdgcn_readlane(vi, 31)); // sum(16..31)
+    // A 16-thread block (tile_size 4) only fills the low row of its wave. The
+    // high row's lanes never execute, and unlike ds_bpermute (which returns 0
+    // for a disabled source lane) readlane returns whatever the register holds.
+    // Callers must keep every thread of the block alive up to this point, and
+    // block sizes are 16 or a multiple of 32, so this is the only partial case.
+    const bool has_high_row = blockDim.x * blockDim.y * blockDim.z >= 32u;
+    return has_high_row ? lo + hi : lo; // full-wave sum, broadcast to all lanes
+}
+
+// Same ladder for a 32-lane max, broadcast to all lanes. Full waves only: the
+// caller must run it with all 32 lanes of the wave active.
+template<int DPP_CTRL>
+__device__ __forceinline__ int32_t dpp_row_shr_max(int32_t v) {
+    return max(v, __builtin_amdgcn_update_dpp(v, v, DPP_CTRL, 0xf, 0xf, false));
+}
+
+__device__ __forceinline__ int32_t dpp_permlane_warpMax32(int32_t v) {
+    v = dpp_row_shr_max<0x118>(v); // row_shr:8
+    v = dpp_row_shr_max<0x114>(v); // row_shr:4
+    v = dpp_row_shr_max<0x112>(v); // row_shr:2
+    v = dpp_row_shr_max<0x111>(v); // row_shr:1
+    return max(__builtin_amdgcn_readlane(v, 15), __builtin_amdgcn_readlane(v, 31));
+}
+#endif
+
+template<int LOGICAL_WARP_SIZE = GSPLAT_WARP_SIZE>
 __device__ inline void rocprim_warpSum_scalar(float& val, typename rocprim::warp_reduce<float,LOGICAL_WARP_SIZE>::storage_type*
             warp_storage_base)
 {
+#if GSPLAT_WARP_SIZE == 32
+    if constexpr (LOGICAL_WARP_SIZE == 32) {
+        // VALU-only 32-lane all-reduce; ignores the LDS scratch entirely.
+        (void)warp_storage_base;
+        val = dpp_permlane_warpSum32(val);
+        return;
+    }
+#endif
     using warp_reduce_t = rocprim::warp_reduce<float, LOGICAL_WARP_SIZE>;
     //constexpr int NUM_WARPS = BLOCK_SIZE / LOGICAL_WARP_SIZE;
 
@@ -348,7 +471,7 @@ __device__ inline void rocprim_warpSum_scalar(float& val, typename rocprim::warp
 
 //-----------------------------------------------------------------------------
 //  1. float overload  ────────────────────────────────────────────────────────
-template<int LOGICAL_WARP_SIZE = 64>
+template<int LOGICAL_WARP_SIZE = GSPLAT_WARP_SIZE>
 __device__ inline void rocprim_warpSum(float& x, typename rocprim::warp_reduce<float,LOGICAL_WARP_SIZE>::storage_type*
                     warp_storage_base)
 {
@@ -357,7 +480,7 @@ __device__ inline void rocprim_warpSum(float& x, typename rocprim::warp_reduce<f
 
 //-----------------------------------------------------------------------------
 //  2. vec2 / vec3 / vec4 overloads  ─────────────────────────────────────────-
-template<int LOGICAL_WARP_SIZE = 64>
+template<int LOGICAL_WARP_SIZE = GSPLAT_WARP_SIZE>
 __device__ inline void rocprim_warpSum(vec2& v, typename rocprim::warp_reduce<float,LOGICAL_WARP_SIZE>::storage_type*
                     warp_storage_base)
 {
@@ -365,7 +488,7 @@ __device__ inline void rocprim_warpSum(vec2& v, typename rocprim::warp_reduce<fl
     rocprim_warpSum_scalar<LOGICAL_WARP_SIZE>(v.y, warp_storage_base);
 }
 
-template<int LOGICAL_WARP_SIZE = 64>
+template<int LOGICAL_WARP_SIZE = GSPLAT_WARP_SIZE>
 __device__ inline void rocprim_warpSum(vec3& v, typename rocprim::warp_reduce<float,LOGICAL_WARP_SIZE>::storage_type*
                     warp_storage_base)
 {
@@ -374,7 +497,7 @@ __device__ inline void rocprim_warpSum(vec3& v, typename rocprim::warp_reduce<fl
     rocprim_warpSum_scalar<LOGICAL_WARP_SIZE>(v.z, warp_storage_base);
 }
 
-template<int LOGICAL_WARP_SIZE = 64>
+template<int LOGICAL_WARP_SIZE = GSPLAT_WARP_SIZE>
 __device__ inline void rocprim_warpSum(vec4& v, typename rocprim::warp_reduce<float,LOGICAL_WARP_SIZE>::storage_type*
                     warp_storage_base)
 {
@@ -386,7 +509,7 @@ __device__ inline void rocprim_warpSum(vec4& v, typename rocprim::warp_reduce<fl
 
 //-----------------------------------------------------------------------------
 //  3. fixed-size float array overload  ───────────────────────────────────────
-template<int N, int LOGICAL_WARP_SIZE = 64>
+template<int N, int LOGICAL_WARP_SIZE = GSPLAT_WARP_SIZE>
 __device__ inline void rocprim_warpSum(float (&a)[N], typename rocprim::warp_reduce<float,LOGICAL_WARP_SIZE>::storage_type*
                     warp_storage_base)
 {
@@ -403,7 +526,7 @@ inline __device__ void manual_dynamic_reduce_sum_vec2(
 ) {  
     // First, create a mask of all threads with matching labels  
     unsigned long long my_label_mask = 0;  
-    for (int i = 0; i < 64; ++i) {  
+    for (int i = 0; i < GSPLAT_WARP_SIZE; ++i) {  
         if (warp_active_mask & (1ULL << i)) {  
             long long lane_label = __shfl_sync(warp_active_mask, current_label, i);  
             if (lane_label == current_label) {  
@@ -453,7 +576,7 @@ inline __device__ void manual_dynamic_reduce_sum_vec3(
 ) {  
     // First, create a mask of all threads with matching labels  
     unsigned long long my_label_mask = 0;  
-    for (int i = 0; i < 64; ++i) {  
+    for (int i = 0; i < GSPLAT_WARP_SIZE; ++i) {  
         if (warp_active_mask & (1ULL << i)) {  
             long long lane_label = __shfl_sync(warp_active_mask, current_label, i);  
             if (lane_label == current_label) {  
@@ -506,7 +629,7 @@ inline __device__ void manual_dynamic_reduce_sum_vec4(
 ) {  
     // First, create a mask of all threads with matching labels  
     unsigned long long my_label_mask = 0;  
-    for (int i = 0; i < 64; ++i) {  
+    for (int i = 0; i < GSPLAT_WARP_SIZE; ++i) {  
         if (warp_active_mask & (1ULL << i)) {  
             long long lane_label = __shfl_sync(warp_active_mask, current_label, i);  
             if (lane_label == current_label) {  
@@ -563,7 +686,7 @@ inline __device__ void manual_dynamic_reduce_sum_mat3(
 ) {  
     // First, create a mask of all threads with matching labels  
     unsigned long long my_label_mask = 0;  
-    for (int i = 0; i < 64; ++i) {  
+    for (int i = 0; i < GSPLAT_WARP_SIZE; ++i) {  
         if (warp_active_mask & (1ULL << i)) {  
             long long lane_label = __shfl_sync(warp_active_mask, current_label, i);  
             if (lane_label == current_label) {  
@@ -961,6 +1084,19 @@ inline __device__ void ortho_proj_vjp(
     v_mean3d += vec3(fx * v_mean2d[0], fy * v_mean2d[1], 0.f);
 }
 
+// Keep |z| away from zero before dividing by it; the sign is preserved. The
+// floor is far below any useful near plane, so it only acts where near-plane
+// culling does not (near_plane == 0, or the unculled `proj` entry point).
+// persp_proj and persp_proj_vjp must apply the same clamp, otherwise the
+// gradient is not the gradient of the function that was evaluated.
+#if USE_ROCM
+inline __device__ float safe_depth(const float z)
+{
+    const float kMinDepth = 1e-4f;
+    return fabsf(z) < kMinDepth ? copysignf(kMinDepth, z) : z;
+}
+#endif
+
 inline __device__ void persp_proj(
     // inputs
     const vec3 mean3d,
@@ -971,22 +1107,12 @@ inline __device__ void persp_proj(
     const float cy,
     const uint32_t width,
     const uint32_t height,
-#if USE_ROCM
-    const float near_plane,
-#endif
     // outputs
     mat2 &cov2d,
     vec2 &mean2d
 )
 {
     float x = mean3d[0], y = mean3d[1], z = mean3d[2];
-
-#if USE_ROCM
-    // Clamp depth to avoid instability near z ~= 0.
-    const float kMinDepth = 1e-4f;
-    const float min_depth = fmaxf(near_plane, kMinDepth);
-    float z_safe = fabsf(z) < min_depth ? copysignf(min_depth, z) : z;
-#endif
 
     float tan_fovx  = 0.5f * width / fx;
     float tan_fovy  = 0.5f * height / fy;
@@ -996,6 +1122,7 @@ inline __device__ void persp_proj(
     float lim_y_neg = cy / fy + 0.3f * tan_fovy;
 
 #if USE_ROCM
+    const float z_safe = safe_depth(z);
     float rz  = 1.f / z_safe;
     float rz2 = rz * rz;
     float tx  = z_safe * min(lim_x_pos, max(-lim_x_neg, x * rz));
@@ -1040,12 +1167,6 @@ inline __device__ void persp_proj_vjp(
 {
     float x = mean3d[0], y = mean3d[1], z = mean3d[2];
 
-#if USE_ROCM
-    // Clamp depth in backward to avoid exploding gradients near z ~= 0.
-    const float kMinDepth = 1e-4f;
-    float z_safe = fabsf(z) < kMinDepth ? copysignf(kMinDepth, z) : z;
-#endif
-
     float tan_fovx  = 0.5f * width / fx;
     float tan_fovy  = 0.5f * height / fy;
     float lim_x_pos = (width - cx) / fx + 0.3f * tan_fovx;
@@ -1054,6 +1175,7 @@ inline __device__ void persp_proj_vjp(
     float lim_y_neg = cy / fy + 0.3f * tan_fovy;
 
 #if USE_ROCM
+    const float z_safe = safe_depth(z);
     float rz  = 1.f / z_safe;
     float rz2 = rz * rz;
     float tx  = z_safe * min(lim_x_pos, max(-lim_x_neg, x * rz));

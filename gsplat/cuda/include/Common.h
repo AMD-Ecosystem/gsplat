@@ -36,6 +36,23 @@
 #    include "RocmCeilDiv.cuh"
 #endif
 
+// Hardware wavefront width the ROCm kernels are compiled for: 64 on CDNA up to
+// CDNA4 (gfx9xx: MI200/MI300/MI355X), 32 on RDNA and CDNA5 (gfx10xx/11xx/12xx:
+// e.g. gfx1250 / MI455X). Warp reductions, lane masks and the launchers'
+// shared-memory sizing all depend on it, and the launchers are host code, so it
+// cannot be read off the device target there. The build system injects
+// -DGSPLAT_WARP_SIZE (gsplat/cuda/build.py) into both the host and the device
+// compile; Utils.cuh checks the value against the device target. There is no
+// fallback on purpose: a wrong guess compiles and silently corrupts gradients.
+// GSPLAT_WARP_SIZE is ROCm only; the CUDA path never references it.
+#ifdef USE_ROCM
+#    ifndef GSPLAT_WARP_SIZE
+#        error "GSPLAT_WARP_SIZE is undefined: the build must pass -DGSPLAT_WARP_SIZE=32 or 64 (see gsplat/cuda/build.py)"
+#    elif GSPLAT_WARP_SIZE != 32 && GSPLAT_WARP_SIZE != 64
+#        error "GSPLAT_WARP_SIZE must be 32 or 64"
+#    endif
+#endif
+
 namespace gsplat
 {
 //

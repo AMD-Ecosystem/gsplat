@@ -151,11 +151,7 @@ __global__ void projection_ewa_3dgs_packed_fwd_kernel(
         switch(camera_model)
         {
         case CameraModelType::PINHOLE: // perspective projection
-            #if USE_ROCM
-        persp_proj(mean_c, covar_c, Ks[0], Ks[4], Ks[2], Ks[5], image_width, image_height, near_plane, covar2d, mean2d);
-#else
-        persp_proj(mean_c, covar_c, Ks[0], Ks[4], Ks[2], Ks[5], image_width, image_height, covar2d, mean2d);
-#endif
+            persp_proj(mean_c, covar_c, Ks[0], Ks[4], Ks[2], Ks[5], image_width, image_height, covar2d, mean2d);
             break;
         case CameraModelType::ORTHO: // orthographic projection
             ortho_proj(mean_c, covar_c, Ks[0], Ks[4], Ks[2], Ks[5], image_width, image_height, covar2d, mean2d);
@@ -579,7 +575,11 @@ __global__ void projection_ewa_3dgs_packed_bwd_kernel(
 
     auto warp = cg::tiled_partition<32>(cg::this_thread_block());
 
+#if USE_ROCM
+    unsigned int warp_thread_id = threadIdx.x % warpSize;
+#else
     unsigned int warp_thread_id = threadIdx.x % 64;
+#endif
     unsigned long long warp_active_mask = __activemask();
 
     if(sparse_grad)
@@ -627,12 +627,51 @@ __global__ void projection_ewa_3dgs_packed_bwd_kernel(
         // #if __CUDA_ARCH__ >= 700
         // write out results with warp-level reduction
         #if USE_ROCM
+#        if GSPLAT_PROJ_BWD_DIRECT_WRITE
+        // Every lane adds its own gradient atomically; lanes that share a gid
+        // (gid = gaussian_ids[idx] is data dependent) are combined by the
+        // atomics instead of a labeled reduction in front of them.
+        if(v_means != nullptr)
+        {
+            scalar_t *p = v_means + bid * N * 3 + gid * 3;
+            unsafeAtomicAdd(p, static_cast<scalar_t>(v_mean.x));
+            unsafeAtomicAdd(p + 1, static_cast<scalar_t>(v_mean.y));
+            unsafeAtomicAdd(p + 2, static_cast<scalar_t>(v_mean.z));
+        }
+        if(v_covars != nullptr)
+        {
+            scalar_t *p = v_covars + bid * N * 6 + gid * 6;
+            unsafeAtomicAdd(p, static_cast<scalar_t>(v_covar[0][0]));
+            unsafeAtomicAdd(p + 1, static_cast<scalar_t>(v_covar[0][1] + v_covar[1][0]));
+            unsafeAtomicAdd(p + 2, static_cast<scalar_t>(v_covar[0][2] + v_covar[2][0]));
+            unsafeAtomicAdd(p + 3, static_cast<scalar_t>(v_covar[1][1]));
+            unsafeAtomicAdd(p + 4, static_cast<scalar_t>(v_covar[1][2] + v_covar[2][1]));
+            unsafeAtomicAdd(p + 5, static_cast<scalar_t>(v_covar[2][2]));
+        }
+        else
+        {
+            vec4 v_quat(0.f);
+            vec3 v_scale(0.f);
+            mat3 rotmat = quat_to_rotmat(quat);
+            quat_scale_to_covar_vjp(quat, scale, rotmat, v_covar, v_quat, v_scale);
+
+            scalar_t *pq = v_quats + bid * N * 4 + gid * 4;
+            scalar_t *ps = v_scales + bid * N * 3 + gid * 3;
+            unsafeAtomicAdd(pq, static_cast<scalar_t>(v_quat.x));
+            unsafeAtomicAdd(pq + 1, static_cast<scalar_t>(v_quat.y));
+            unsafeAtomicAdd(pq + 2, static_cast<scalar_t>(v_quat.z));
+            unsafeAtomicAdd(pq + 3, static_cast<scalar_t>(v_quat.w));
+            unsafeAtomicAdd(ps, static_cast<scalar_t>(v_scale.x));
+            unsafeAtomicAdd(ps + 1, static_cast<scalar_t>(v_scale.y));
+            unsafeAtomicAdd(ps + 2, static_cast<scalar_t>(v_scale.z));
+        }
+#        else
         if(v_means != nullptr)
         {
             manual_dynamic_reduce_sum_vec3(v_mean, gid, warp_thread_id, warp_active_mask);
 
             unsigned long long my_gid_mask = 0;
-            for(int i = 0; i < 64; ++i)
+            for(int i = 0; i < GSPLAT_WARP_SIZE; ++i)
             {
                 long long lane_gid_temp = __shfl_sync(warp_active_mask, gid, i);
                 if((warp_active_mask & (1ULL << i)) && (lane_gid_temp == gid))
@@ -655,7 +694,7 @@ __global__ void projection_ewa_3dgs_packed_bwd_kernel(
             manual_dynamic_reduce_sum_mat3(v_covar, gid, warp_thread_id, warp_active_mask);
 
             unsigned long long my_gid_mask = 0;
-            for(int i = 0; i < 64; ++i)
+            for(int i = 0; i < GSPLAT_WARP_SIZE; ++i)
             {
                 long long lane_gid_temp = __shfl_sync(warp_active_mask, gid, i);
                 if((warp_active_mask & (1ULL << i)) && (lane_gid_temp == gid))
@@ -687,7 +726,7 @@ __global__ void projection_ewa_3dgs_packed_bwd_kernel(
             manual_dynamic_reduce_sum_vec3(v_scale, gid, warp_thread_id, warp_active_mask);
 
             unsigned long long my_gid_mask = 0;
-            for(int i = 0; i < 64; ++i)
+            for(int i = 0; i < GSPLAT_WARP_SIZE; ++i)
             {
                 long long lane_gid_temp = __shfl_sync(warp_active_mask, gid, i);
                 if((warp_active_mask & (1ULL << i)) && (lane_gid_temp == gid))
@@ -710,6 +749,7 @@ __global__ void projection_ewa_3dgs_packed_bwd_kernel(
                 unsafeAtomicAdd(target_v_scales_ptr + 2, static_cast<scalar_t>(v_scale.z));
             }
         }
+#        endif
         #else
         auto warp_group_g = cg::labeled_partition(warp, gid);
         if(v_means != nullptr)
@@ -769,7 +809,7 @@ __global__ void projection_ewa_3dgs_packed_bwd_kernel(
         manual_dynamic_reduce_sum_vec3(v_t, cid, warp_thread_id, warp_active_mask);
 
         unsigned long long my_cid_mask = 0;
-        for(int i = 0; i < 64; ++i)
+        for(int i = 0; i < GSPLAT_WARP_SIZE; ++i)
         {
             long long lane_cid_temp = __shfl_sync(warp_active_mask, cid, i);
             if((warp_active_mask & (1ULL << i)) && (lane_cid_temp == cid))

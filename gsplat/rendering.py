@@ -199,9 +199,18 @@ def _get_default_nccl_process_group_name() -> str:
 
 
 def _resolve_tile_size(
-    tile_size: Optional[int], with_eval3d: bool, width: int, height: int
+    tile_size: Optional[int],
+    with_eval3d: bool,
+    width: int,
+    height: int,
+    device: Optional[torch.device] = None,
 ) -> int:
     """Resolve a None-valued tile_size to the path-correct default.
+
+    ROCm only: the 3DGS default is 8, which selects the dedicated backward
+    kernels (see README_AMD.md). `device` is the device of the Gaussians;
+    without it the default stays 16, which is what `_rasterization()` uses: it
+    has no backward kernel to select.
 
     The 3DGS kernel is compiled with TILE_SIZE=16 only; the 3DGUT kernel
     dispatches at compile time on tile_size in {8, 16} and the optimum is
@@ -226,6 +235,8 @@ def _resolve_tile_size(
         return tile_size
     if with_eval3d:
         return 16 if min(width, height) >= 1080 else 8
+    if torch.version.hip and device is not None and device.type == "cuda":
+        return 8
     return 16
 
 
@@ -421,7 +432,8 @@ def rasterization(
             post-activation color values. Default is None.
         packed: Whether to use packed mode which is more memory efficient but might or
             might not be as fast. Default is True.
-        tile_size: The size of the tiles for rasterization. Default is 16.
+        tile_size: The size of the tiles for rasterization. Default is 16
+            (8 on ROCm builds).
             (Note: other values are not tested)
         backgrounds: The background colors. [..., C, D]. Default is None.
         render_mode: The rendering mode. Supported modes are "RGB", "d", "Ed", "D", "ED",
@@ -533,7 +545,7 @@ def rasterization(
         width = lidar_coeffs.n_columns
         height = lidar_coeffs.n_rows
 
-    tile_size = _resolve_tile_size(tile_size, with_eval3d, width, height)
+    tile_size = _resolve_tile_size(tile_size, with_eval3d, width, height, means.device)
 
     if covars is not None:
         quats, scales = None, None

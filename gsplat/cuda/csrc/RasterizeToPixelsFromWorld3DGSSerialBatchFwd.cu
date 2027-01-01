@@ -16,6 +16,14 @@
  * limitations under the License.
  */
 
+// gfx1250 (wave32): compile this file without FMA contraction, above every
+// #include. See RasterizeToPixelsFromWorld3DGSParallelBatchBwd.cu: the backward
+// recomputes alpha and must not differ from this file by context-dependent
+// fusions.
+#if defined(USE_ROCM) && GSPLAT_WARP_SIZE == 32
+#    pragma clang fp contract(off)
+#endif
+
 #include "Config.h"
 
 #if GSPLAT_BUILD_3DGUT
