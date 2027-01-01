@@ -198,10 +198,26 @@ grep -E '^FAILED' /tmp/pytest.log
   - `test_compression.py::test_png_compression`, which only needs the optional
     `PLAS` package (`pip install git+https://github.com/fraunhoferhhi/PLAS.git`).
 - Known ROCm xfails are listed in `conftest.py`.
-- The test counts above were recorded when `rasterization()` still defaulted to
-  `tile_size=16` on ROCm and before the projection and SH backward switches
-  (see [MI455X](#mi455x-gfx1250-wavefront-32)) were on for wavefront-64. They
-  have not been re-recorded on MI300X / MI355X since.
+- The MI300X test counts above were recorded when `rasterization()` still
+  defaulted to `tile_size=16` on ROCm and before the projection and SH backward
+  switches (see [MI455X](#mi455x-gfx1250-wavefront-32)) were on for
+  wavefront-64. They have not been re-recorded on MI300X since.
+- **MI355X (gfx950)**, with the `tile_size=8` default and the two switches on
+  (commit `5bbde09`, fresh clone and clean build, ROCm build of `nerfacc`
+  installed): build with 0 errors; **3037 passed, 158 skipped, 11 xfailed,
+  2 xpassed, 18 failed** (~22 min), 0 hard failures. The 18 failures are:
+  - 5 `test_basic.py::test_projection` cases
+    (`batch_dims{0,1,2}-True-True-pinhole`, `batch_dims{1,2}-True-True-ortho`)
+    and 12 `test_basic.py::test_fully_fused_projection_packed` cases
+    (`batch_dims{0,1,2}` x pinhole / fisheye x `False-False-True` /
+    `True-False-True`): single-element `v_quats` / `v_scales` gradient
+    mismatches of the kind described above;
+  - `test_compression.py::test_png_compression` (`PLAS`).
+
+  The count is the same as in the run made on MI355X before the default tile
+  size and the switches changed (18 failed, 2676 passed; the test IDs of that
+  run were not kept). `tests/test_rocm_tile8.py::test_rasterization_default_tile_size`
+  passed in 10 of 10 repeats. Timings were not taken on MI355X.
 - **MI300 performance path:** on ROCm, `rasterization(..., tile_size=8)` selects a
   wave64 backward kernel (`rasterize_bs64_to_pixels_3dgs_bwd_kernel`: one 64-thread
   wavefront per 8x8 tile, register-resident gaussians, DPP reductions, wave-coalesced
@@ -280,8 +296,9 @@ devices when it is unset.
 - Three more kernel paths are switches in `gsplat/cuda/include/Utils.cuh`.
   `GSPLAT_FWD_F4_MAXCDIM` is on for wavefront-32 targets only.
   `GSPLAT_PROJ_BWD_DIRECT_WRITE` and `GSPLAT_SH_BWD_ROW_KERNEL` are on for
-  every ROCm target; the wavefront-64 builds of these two compile for gfx942
-  and gfx950 but have not been run, and every timing below is from MI455X.
+  every ROCm target; on wavefront-64 these two have passed the test suite on
+  MI355X (gfx950) and been compiled for gfx942, and every timing below is from
+  MI455X.
   `GSPLAT_EXTRA_DEFINES` sets a switch explicitly, for example
   `GSPLAT_EXTRA_DEFINES="GSPLAT_SH_BWD_ROW_KERNEL=0 GSPLAT_PROJ_BWD_DIRECT_WRITE=0"`
   for the stock kernels.
