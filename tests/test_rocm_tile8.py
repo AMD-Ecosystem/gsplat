@@ -350,6 +350,40 @@ def _assert_same_gradient(name: str, actual: torch.Tensor, expected: torch.Tenso
     )
 
 
+def _assert_same_gradient_except_threshold_pixels(
+    name: str, actual: torch.Tensor, expected: torch.Tensor
+):
+    """`_assert_same_gradient` for the gradients of a whole `rasterization()`
+    call at two tile sizes, which allows for pixels on the alpha threshold.
+
+    A Gaussian is left out of a pixel when its alpha there is below 1/255. The
+    backward kernels of the two tile sizes evaluate alpha with a difference in
+    the last bit, so where alpha is within about 1e-6 of the threshold one of
+    them keeps the pixel and the other drops it. That changes the gradient of
+    that Gaussian by one pixel's contribution (about 1% where it was looked
+    at) and the gradients of the Gaussians in front of it in that pixel by
+    less. The scene is random (`load_test_data` draws scales, quaternions and
+    opacities), and about one such pixel per image is to be expected.
+
+    So: at most 0.01% of the elements may be outside the bounds of
+    `_assert_same_gradient`, and none by more than 100 times the absolute and
+    the relative bound. A missing or duplicated contribution of the kernel
+    would affect every Gaussian of a tile or a wave, not a handful.
+    """
+    assert torch.isfinite(actual).all(), f"{name}: NaN/Inf"
+    scale = expected.abs().max().item()
+    assert scale > 0, f"{name}: reference gradient is all zero"
+    error = (actual - expected).abs()
+    outside = (error > 1e-5 * scale + 1e-3 * expected.abs()).sum().item()
+    assert outside <= 1e-4 * expected.numel(), (
+        f"{name}: {outside} of {expected.numel()} elements differ by more than "
+        f"rtol=1e-3, atol={1e-5 * scale:.3g}"
+    )
+    torch.testing.assert_close(
+        actual, expected, rtol=0.1, atol=1e-3 * scale, msg=lambda m: f"{name}: {m}"
+    )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
 @pytest.mark.skipif(not gsplat.has_3dgs(), reason="3DGS support isn't built in")
 @pytest.mark.parametrize("packed", [False, True], ids=["dense", "packed"])
@@ -539,7 +573,7 @@ def test_rasterization_default_tile_size(test_data, packed: bool):
     for name, grad, grad16 in zip(
         ("means", "quats", "scales", "opacities", "colors"), grads, grads16
     ):
-        _assert_same_gradient(name, grad, grad16)
+        _assert_same_gradient_except_threshold_pixels(name, grad, grad16)
 
 
 def test_rasterization_torch_default_tile_size(test_data):
