@@ -235,6 +235,21 @@ width: an architecture list that mixes the two is rejected. Setting
 extensions take the architecture from `PYTORCH_ROCM_ARCH`, or from the visible
 devices when it is unset.
 
+**Default tile size.** On wavefront-32 GPUs `rasterization()` uses
+`tile_size=8` for 3DGS when the caller does not pass one; on wavefront-64 GPUs
+and on CUDA the default stays 16. The GPU is recognised by its architecture
+name, with the rule the build uses. An explicit `tile_size` is used as given,
+and the image does not depend on it: in the five `tests/test_rasterization.py`
+cases compared, the images at 8 and 16 are bit-identical. The defaults of
+3DGUT (by resolution) and 2DGS (16) are unchanged, and so is that of
+`_rasterization()`, the PyTorch-autograd version (16). Its rasterizer blends
+`100 * tile_size**2` Gaussians of a tile per iteration and is only exact for
+tiles that hold no more than that, 25,600 at 16 and 6,400 at 8; the test scene
+has up to 8,833 in a tile. `rasterize_to_pixels_sparse` and the
+`rasterize_*contributing_gaussian*` functions accept tile sizes 4 and 16 only,
+so to feed them the intersection lists in `meta`, call `rasterization()` with
+`tile_size=16`.
+
 **What differs in the kernels on wavefront-32.**
 
 - `tile_size=8` for dense 3DGS rasterization uses
@@ -290,7 +305,7 @@ devices when it is unset.
 
 - Build: wheel and all JIT/experimental extensions compile with 0 errors
   (about 18 minutes for the wheel with `MAX_JOBS=64`).
-- Tests: **3052 passed, 157 skipped, 8 xfailed, 5 xpassed, 5 failed** (about
+- Tests: **3056 passed, 157 skipped, 8 xfailed, 5 xpassed, 5 failed** (about
   7.5 minutes). The 5 failures are:
   - `test_basic.py::test_projection[batch_dims{1,2}-{True,False}-True-pinhole]`,
     four cases: one `v_quats` element out of about 677,000 is outside the
@@ -309,14 +324,16 @@ devices when it is unset.
 
 **Training benchmark.** Mip-NeRF 360 `stump`, `examples/simple_trainer.py
 default --data_factor 4`, 30,000 steps, two runs per row, all eight runs in one
-session. The trainer has no tile-size option; the `tile_size=8` rows override
-the library default. The "stock" rows are the build before the three switches
-above were added, which is what they compile to when set to 0.
+session. The trainer has no tile-size option, so it runs at the library
+default. These runs were made while that was still 16 on MI455X, and the
+`tile_size=8` rows overrode it; the kernels are the same. The "stock" rows are
+the build before the three switches above were added, which is what they
+compile to when set to 0.
 
 | `tile_size` | Training | PSNR | SSIM | LPIPS | Render | Gaussians |
 |---|---|---|---|---|---|---|
-| 16 (default) | 226 s, 226 s | 26.83, 26.92 | 0.781, 0.783 | 0.145, 0.144 | 2.30, 2.32 ms/image | 4.64 M, 4.64 M |
-| 8 | 218 s, 217 s | 26.84, 26.87 | 0.781, 0.781 | 0.145, 0.145 | 2.27, 2.22 ms/image | 4.74 M, 4.68 M |
+| 16 | 226 s, 226 s | 26.83, 26.92 | 0.781, 0.783 | 0.145, 0.144 | 2.30, 2.32 ms/image | 4.64 M, 4.64 M |
+| 8 (default on MI455X) | 218 s, 217 s | 26.84, 26.87 | 0.781, 0.781 | 0.145, 0.145 | 2.27, 2.22 ms/image | 4.74 M, 4.68 M |
 | 16, stock forward, projection and SH kernels | 242 s, 242 s | 26.91, 26.91 | 0.784, 0.782 | 0.142, 0.143 | 2.50, 2.50 ms/image | 4.71 M, 4.73 M |
 | 8, stock forward, projection and SH kernels | 223 s, 221 s | 26.83, 26.88 | 0.781, 0.782 | 0.145, 0.144 | 2.31, 2.28 ms/image | 4.76 M, 4.59 M |
 
@@ -339,10 +356,28 @@ trainer's settings (`packed=False`):
 | All GPU kernels of the step, without the image upload | 5.19 ms (with the three stock kernels: 5.90 ms) | 4.29 ms (4.91 ms) |
 
 `tile_size=8` is the faster setting on MI455X for this scene, by 4% in training
-and by 3% in rendering. The library default is 16 on every GPU. At
+and by 3% in rendering, which is why it is the default there. With the default
+in place, the unmodified trainer took 216 s, and 228 s with the default
+overridden to 16 (one run each, in a later session; PSNR 26.90 and 26.88). At
 `tile_size=8` the three switches save 0.6 ms of kernel time per step on the
 trained model, which would be up to 18 s over 30,000 steps, but 4 s of the
 training run; why was not investigated.
+
+The forward and backward rasterizer kernels together are faster at 8 for every
+channel count measured (same model, random colours and image gradients):
+
+| Channels | `tile_size=16` | `tile_size=8` |
+|---|---|---|
+| 1 | 2.53 ms | 1.48 ms |
+| 3 | 2.81 ms | 1.50 ms |
+| 8 | 3.50 ms | 1.74 ms |
+| 16 | 4.64 ms | 2.19 ms |
+| 21 | 5.25 ms | 4.56 ms |
+| 32 | 19.47 ms | 12.48 ms |
+
+Above 16 channels the backward pass at 8 is the generic kernel. The other
+kernels of a training step take 0.14 ms more at 8 (step table above), which is
+not in this table.
 
 Compare timings of one session only. Between two earlier sessions on this GPU
 the same kernels differed by 6 to 8% in training time (223 s and 240 s at

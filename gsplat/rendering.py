@@ -15,6 +15,7 @@
 # limitations under the License.
 
 from dataclasses import dataclass
+import functools
 import math
 from typing import Any, Dict, Optional, Tuple, cast
 
@@ -198,10 +199,32 @@ def _get_default_nccl_process_group_name() -> str:
     return distributed_c10d._get_process_group_name(process_group)
 
 
+@functools.lru_cache(maxsize=None)
+def _rocm_wavefront_size(device_index: int) -> int:
+    """Lanes per wavefront of a ROCm GPU: 32 on gfx10/11/12 (e.g. gfx1250 /
+    MI455X), 64 on everything older. Only called on ROCm builds."""
+    from .cuda.build import rocm_warp_size_for_arch
+
+    props = torch.cuda.get_device_properties(device_index)
+    try:
+        return rocm_warp_size_for_arch(getattr(props, "gcnArchName", ""))
+    except ValueError:
+        return 64
+
+
 def _resolve_tile_size(
-    tile_size: Optional[int], with_eval3d: bool, width: int, height: int
+    tile_size: Optional[int],
+    with_eval3d: bool,
+    width: int,
+    height: int,
+    device: Optional[torch.device] = None,
 ) -> int:
     """Resolve a None-valued tile_size to the path-correct default.
+
+    ROCm only: on wavefront-32 GPUs (gfx1250 / MI455X) the 3DGS default is 8,
+    which selects the multi-tile backward kernel (see README_AMD.md). `device`
+    is the device of the Gaussians; without it the default stays 16, which is
+    what `_rasterization()` uses: it has no backward kernel to select.
 
     The 3DGS kernel is compiled with TILE_SIZE=16 only; the 3DGUT kernel
     dispatches at compile time on tile_size in {8, 16} and the optimum is
@@ -226,6 +249,12 @@ def _resolve_tile_size(
         return tile_size
     if with_eval3d:
         return 16 if min(width, height) >= 1080 else 8
+    if torch.version.hip and device is not None and device.type == "cuda":
+        index = device.index
+        if index is None:
+            index = torch.cuda.current_device()
+        if _rocm_wavefront_size(index) == 32:
+            return 8
     return 16
 
 
@@ -421,7 +450,8 @@ def rasterization(
             post-activation color values. Default is None.
         packed: Whether to use packed mode which is more memory efficient but might or
             might not be as fast. Default is True.
-        tile_size: The size of the tiles for rasterization. Default is 16.
+        tile_size: The size of the tiles for rasterization. Default is 16
+            (8 on ROCm wavefront-32 GPUs such as MI455X).
             (Note: other values are not tested)
         backgrounds: The background colors. [..., C, D]. Default is None.
         render_mode: The rendering mode. Supported modes are "RGB", "d", "Ed", "D", "ED",
@@ -533,7 +563,7 @@ def rasterization(
         width = lidar_coeffs.n_columns
         height = lidar_coeffs.n_rows
 
-    tile_size = _resolve_tile_size(tile_size, with_eval3d, width, height)
+    tile_size = _resolve_tile_size(tile_size, with_eval3d, width, height, means.device)
 
     if covars is not None:
         quats, scales = None, None
