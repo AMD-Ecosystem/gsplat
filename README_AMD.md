@@ -254,51 +254,99 @@ devices when it is unset.
   the same, entry for entry. The limit is `GSPLAT_ISECT_WAVE_MIN_TILES`;
   `GSPLAT_EXTRA_DEFINES="GSPLAT_ISECT_WAVE_MIN_TILES=0"` builds the stock
   kernel.
+- Three more kernels have a wave32 path. Each is a switch in
+  `gsplat/cuda/include/Utils.cuh` that is on for wavefront-32 targets and off
+  for wavefront-64 ones, where the compiled kernels are the same as before.
+  `GSPLAT_EXTRA_DEFINES` sets a switch explicitly, for example
+  `GSPLAT_EXTRA_DEFINES="GSPLAT_SH_BWD_ROW_KERNEL=0"`.
+  - `GSPLAT_FWD_F4_MAXCDIM` (64; 0 builds the stock kernel). Up to that many
+    colour channels, the forward rasterizer keeps the Gaussians of a tile
+    batch in shared memory as two `float4` each and reads the next entry while
+    it blends the current one. The image is the same, bit for bit. Above 64
+    channels the stock layout is used: there the float4 layout made no
+    consistent difference (129 channels: none; 513 channels: 6% slower at
+    `tile_size=16`, 7% faster at 8).
+  - `GSPLAT_PROJ_BWD_DIRECT_WRITE` (1; 0 builds the stock kernels). In the
+    fused and packed projection backward kernels every thread writes the
+    gradients of its own Gaussian, with a store when the launch has one camera
+    and with atomic adds otherwise. The stock kernels first sum the lanes of a
+    wave that hold the same Gaussian and let one of them do the atomic adds.
+    The gradients differ from the stock kernels' in the last bits; against a
+    float64 reference the mean error is the same to within 6%.
+  - `GSPLAT_SH_BWD_ROW_KERNEL` (1; 0 uses the stock kernel everywhere). The
+    spherical-harmonics backward pass for dense input with masks and three
+    channels, which is what `rasterization(packed=False)` runs, clears
+    `v_coeffs` with a fill and then uses one thread per Gaussian that writes
+    only the Gaussians visible in some image. The stock kernel uses one thread
+    per Gaussian and channel and also writes the zeros of the masked
+    Gaussians, which is most of its time on a trained scene. Packed input,
+    input without masks and other channel counts use the stock kernel.
+- ROCm builds pass `-munsafe-fp-atomics` to hipcc. With the ROCm 10.1 compiler
+  the generated code is the same with and without it, on gfx1250, gfx950 and
+  gfx942: the floating-point atomic adds are native instructions either way.
 
 **Expected result** (MI455X, ROCm 10.1.0 / torch 2.14.0+rocm10.1.0, with
 `nerfacc`, `scipy` and the example trainer's requirements installed):
 
 - Build: wheel and all JIT/experimental extensions compile with 0 errors
   (about 18 minutes for the wheel with `MAX_JOBS=64`).
-- Tests: **2716 passed, 133 skipped, 8 xfailed, 5 xpassed, 3 failed** (about
-  6 minutes). The 3 failures are:
-  - `test_basic.py::test_projection[batch_dims1-True-True-pinhole]` and
-    `[batch_dims2-True-True-pinhole]`: one `v_quats` element out of 676,894,
-    relative error 7e-5, the same kind of mismatch as on MI300X;
+- Tests: **3052 passed, 157 skipped, 8 xfailed, 5 xpassed, 5 failed** (about
+  7.5 minutes). The 5 failures are:
+  - `test_basic.py::test_projection[batch_dims{1,2}-{True,False}-True-pinhole]`,
+    four cases: one `v_quats` element out of about 677,000 is outside the
+    tolerance, the same kind of mismatch as on MI300X. It is the same element
+    in all four, of a Gaussian with scales 1.8e-2, 4e-4 and 2.5e-4. The kernel
+    and the test's fp32 PyTorch reference differ there by 1.6e-3 and 1.7e-3,
+    8% and 1% more than the test allows; from a float64 evaluation the kernel
+    is 1.0e-3 away and the fp32 reference 0.5e-3 to 0.7e-3. With
+    `GSPLAT_PROJ_BWD_DIRECT_WRITE=0` the two `True-True` cases fail the same
+    way and the two `False-True` cases pass: the two write-outs round
+    differently, and there the element is just inside the tolerance;
   - `test_compression.py::test_png_compression`, which needs `PLAS`.
 - The 5 xpasses are entries of the ROCm xfail list in `conftest.py` that do not
   fail on this GPU: `test_rasterize_to_pixels[batch_dims{0,1,2}-128]` and two
   `test_rasterize_to_pixels_eval3d[...-pinhole-8]` cases.
 
 **Training benchmark.** Mip-NeRF 360 `stump`, `examples/simple_trainer.py
-default --data_factor 4`, 30,000 steps, three runs per tile size. The trainer
-has no tile-size option; the `tile_size=8` rows override the library default.
+default --data_factor 4`, 30,000 steps, two runs per row, all eight runs in one
+session. The trainer has no tile-size option; the `tile_size=8` rows override
+the library default. The "stock" rows are the build before the three switches
+above were added, which is what they compile to when set to 0.
 
 | `tile_size` | Training | PSNR | SSIM | LPIPS | Render | Gaussians |
 |---|---|---|---|---|---|---|
-| 16 (default) | 241 s, 243 s, 241 s | 26.89, 26.90, 26.86 | 0.782, 0.781, 0.782 | 0.144, 0.145, 0.145 | 2.50, 2.50, 2.52 ms/image | 4.73 M, 4.82 M, 4.71 M |
-| 8 | 221 s, 220 s, 223 s | 26.89, 26.92, 26.85 | 0.782, 0.783, 0.782 | 0.145, 0.144, 0.143 | 2.29, 2.24, 2.32 ms/image | 4.65 M, 4.51 M, 4.73 M |
+| 16 (default) | 226 s, 226 s | 26.83, 26.92 | 0.781, 0.783 | 0.145, 0.144 | 2.30, 2.32 ms/image | 4.64 M, 4.64 M |
+| 8 | 218 s, 217 s | 26.84, 26.87 | 0.781, 0.781 | 0.145, 0.145 | 2.27, 2.22 ms/image | 4.74 M, 4.68 M |
+| 16, stock forward, projection and SH kernels | 242 s, 242 s | 26.91, 26.91 | 0.784, 0.782 | 0.142, 0.143 | 2.50, 2.50 ms/image | 4.71 M, 4.73 M |
+| 8, stock forward, projection and SH kernels | 223 s, 221 s | 26.83, 26.88 | 0.781, 0.782 | 0.145, 0.144 | 2.31, 2.28 ms/image | 4.76 M, 4.59 M |
 
 The number of Gaussians differs from run to run because densification is not
-deterministic. With the stock intersection kernel, one run per tile size in the
-same session took 240 s and 2.56 ms/image at `tile_size=16`, and 232 s and
-2.95 ms/image at 8.
+deterministic. The wave32 intersection kernel is in all four rows. In an
+earlier session, before the three switches, it took training at `tile_size=8`
+from 232 s to 221 s and rendering from 2.95 to 2.29 ms/image, and made no
+difference at `tile_size=16` (240 s against 241 s).
 
-On a trained model (4.67 M Gaussians, 1244x825), one training step:
+On a trained model (4.67 M Gaussians, 1244x825), one training step with the
+trainer's settings (`packed=False`):
 
 | Kernel | `tile_size=16` | `tile_size=8` |
 |---|---|---|
-| Backward rasterizer | 1.83 ms | 0.93 ms |
-| Forward rasterizer | 0.74 ms | 0.46 ms |
-| Tile intersection, both passes | 0.05 ms (stock kernel: 0.22 ms) | 0.10 ms (stock kernel: 0.80 ms) |
+| Backward rasterizer | 1.76 ms | 0.92 ms |
+| Forward rasterizer | 0.63 ms (stock layout: 0.78 ms) | 0.43 ms (stock layout: 0.50 ms) |
+| SH backward, with the fill of `v_coeffs` | 0.31 ms (stock kernel: 0.79 ms) | 0.30 ms (stock kernel: 0.79 ms) |
+| Projection backward | 0.13 ms (stock write-out: 0.18 ms) | 0.13 ms (stock write-out: 0.18 ms) |
+| Tile intersection, both passes | 0.11 ms (stock kernel: 0.26 ms) | 0.15 ms (stock kernel: 0.85 ms) |
+| All GPU kernels of the step, without the image upload | 5.19 ms (with the three stock kernels: 5.90 ms) | 4.29 ms (4.91 ms) |
 
-`tile_size=8` is the faster setting on MI455X for this scene, by 8% in training
-and by 9% in rendering. The library default is 16 on every GPU.
+`tile_size=8` is the faster setting on MI455X for this scene, by 4% in training
+and by 3% in rendering. The library default is 16 on every GPU. At
+`tile_size=8` the three switches save 0.6 ms of kernel time per step on the
+trained model, which would be up to 18 s over 30,000 steps, but 4 s of the
+training run; why was not investigated.
 
-Compare timings of one session only. An earlier session on the same GPU, with
-the stock intersection kernel and otherwise the same kernels, took 6 to 8% less
-time than the stock-kernel runs above (223 s and 222 s at `tile_size=16`, 218 s
-and 217 s at 8).
+Compare timings of one session only. Between two earlier sessions on this GPU
+the same kernels differed by 6 to 8% in training time (223 s and 240 s at
+`tile_size=16`).
 
 **Fast math.** `ROCM_FAST_MATH=1` at build time adds `-ffast-math`. It is off
 by default. On MI455X it did not change the `stump` timings at `tile_size=16`
