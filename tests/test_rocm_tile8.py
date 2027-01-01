@@ -482,39 +482,30 @@ def test_rasterize_to_pixels_tile8_kernel_paths(
         assert (out["absgrad"] >= out["v_means2d"].abs() * (1 - 1e-4) - 1e-6).all()
 
 
-def _default_3dgs_tile_size() -> int:
-    """What `rasterization()` picks for 3DGS on this GPU: 8 on wave32, else 16."""
-    from gsplat.cuda.build import rocm_warp_size_for_arch
-
-    arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", "")
-    return 8 if arch and rocm_warp_size_for_arch(arch) == 32 else 16
-
-
 def test_resolve_tile_size():
-    """The default tile size: 8 for 3DGS on wave32 GPUs, otherwise unchanged."""
+    """The default tile size on ROCm: 8 for 3DGS, otherwise unchanged."""
     from gsplat.rendering import _resolve_tile_size
 
-    expected = _default_3dgs_tile_size()
-    assert _resolve_tile_size(None, False, 640, 480, device) == expected
-    assert _resolve_tile_size(None, False, 1920, 1080, device) == expected
-    assert _resolve_tile_size(None, False, 640, 480, torch.device("cuda")) == expected
-    # Without a GPU device to ask, the default is the stock one.
+    assert _resolve_tile_size(None, False, 640, 480, device) == TILE_SIZE
+    assert _resolve_tile_size(None, False, 1920, 1080, device) == TILE_SIZE
+    assert _resolve_tile_size(None, False, 640, 480, torch.device("cuda")) == TILE_SIZE
+    # Without a GPU device (`_rasterization()` passes none) it is the stock one.
     assert _resolve_tile_size(None, False, 640, 480) == 16
     assert _resolve_tile_size(None, False, 640, 480, torch.device("cpu")) == 16
     # An explicit tile size is returned as given.
     for tile_size in (4, 8, 16):
         assert _resolve_tile_size(tile_size, False, 640, 480, device) == tile_size
-    # The 3DGUT rule (by resolution) does not depend on the GPU.
+    # The 3DGUT rule (by resolution) is the stock one.
     assert _resolve_tile_size(None, True, 640, 480, device) == 8
     assert _resolve_tile_size(None, True, 1920, 1080, device) == 16
 
 
 @pytest.mark.parametrize("packed", [False, True])
 def test_rasterization_default_tile_size(test_data, packed: bool):
-    """`rasterization()` without `tile_size` uses the default of this GPU and
-    renders the same image and gradients as with `tile_size=16`."""
+    """`rasterization()` without `tile_size` uses 8 and renders the same image
+    and gradients as with `tile_size=16`."""
     torch.manual_seed(42)
-    expected = _default_3dgs_tile_size()
+    expected = TILE_SIZE
     width, height = test_data["width"], test_data["height"]
     colors = torch.rand(test_data["means"].shape[0], 3, device=device)
 
@@ -553,7 +544,7 @@ def test_rasterization_default_tile_size(test_data, packed: bool):
 
 def test_rasterization_torch_default_tile_size(test_data):
     """`_rasterization()` (the PyTorch-autograd version) keeps the default of 16
-    on every GPU and renders the same image as `rasterization()`."""
+    and renders the same image as `rasterization()`."""
     pytest.importorskip("nerfacc")
     from gsplat.rendering import _rasterization
 
@@ -571,7 +562,7 @@ def test_rasterization_torch_default_tile_size(test_data):
         test_data["height"],
     )
     image, alpha, meta = gsplat.rasterization(*args, packed=False)
-    assert meta["tile_size"] == _default_3dgs_tile_size()
+    assert meta["tile_size"] == TILE_SIZE
     _image, _alpha, _meta = _rasterization(*args)
     assert _meta["tile_size"] == 16
     torch.testing.assert_close(image, _image, rtol=1e-4, atol=1e-4)
