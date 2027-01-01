@@ -198,13 +198,30 @@ grep -E '^FAILED' /tmp/pytest.log
   - `test_compression.py::test_png_compression`, which only needs the optional
     `PLAS` package (`pip install git+https://github.com/fraunhoferhhi/PLAS.git`).
 - Known ROCm xfails are listed in `conftest.py`.
+- The test counts above were recorded when `rasterization()` still defaulted to
+  `tile_size=16` on ROCm and before the projection and SH backward switches
+  (see [MI455X](#mi455x-gfx1250-wavefront-32)) were on for wavefront-64. They
+  have not been re-recorded on MI300X / MI355X since.
 - **MI300 performance path:** on ROCm, `rasterization(..., tile_size=8)` selects a
   wave64 backward kernel (`rasterize_bs64_to_pixels_3dgs_bwd_kernel`: one 64-thread
   wavefront per 8x8 tile, register-resident gaussians, DPP reductions, wave-coalesced
   `v_colors` atomics). On MI300X (1920x1080, 300k gaussians, fwd+bwd) CDIM=32 takes
-  ~6 ms at `tile_size=8` vs ~16 ms at the default `tile_size=16`; CDIM=3 ~1.9 ms vs
+  ~6 ms at `tile_size=8` vs ~16 ms at `tile_size=16`; CDIM=3 ~1.9 ms vs
   ~2.2 ms. `tile_size=8` for dense 3DGS rasterization is ROCm-only; CUDA builds keep
   `{4, 16}`.
+- **Default tile size:** on ROCm builds `rasterization()` uses `tile_size=8` for
+  3DGS when the caller does not pass one; on CUDA builds the default stays 16.
+  An explicit `tile_size` is used as given, and the image does not depend on
+  it: in the five `tests/test_rasterization.py` cases compared on MI455X, the
+  images at 8 and 16 are bit-identical. The defaults of 3DGUT (by resolution)
+  and 2DGS (16) are unchanged, and so is that of `_rasterization()`, the
+  PyTorch-autograd version (16). Its rasterizer blends `100 * tile_size**2`
+  Gaussians of a tile per iteration and is only exact for tiles that hold no
+  more than that, 25,600 at 16 and 6,400 at 8; the test scene has up to 8,833
+  in a tile. `rasterize_to_pixels_sparse` and the
+  `rasterize_*contributing_gaussian*` functions accept tile sizes 4 and 16
+  only, so to feed them the intersection lists in `meta`, call
+  `rasterization()` with `tile_size=16`.
 - On MI355X (gfx950) install the `device-gfx950` extras instead of `device-gfx942`
   (otherwise `hipErrorInvalidKernelFile`); results are in the same range.
 
@@ -235,27 +252,18 @@ width: an architecture list that mixes the two is rejected. Setting
 extensions take the architecture from `PYTORCH_ROCM_ARCH`, or from the visible
 devices when it is unset.
 
-**Default tile size.** On wavefront-32 GPUs `rasterization()` uses
-`tile_size=8` for 3DGS when the caller does not pass one; on wavefront-64 GPUs
-and on CUDA the default stays 16. The GPU is recognised by its architecture
-name, with the rule the build uses. An explicit `tile_size` is used as given,
-and the image does not depend on it: in the five `tests/test_rasterization.py`
-cases compared, the images at 8 and 16 are bit-identical. The defaults of
-3DGUT (by resolution) and 2DGS (16) are unchanged, and so is that of
-`_rasterization()`, the PyTorch-autograd version (16). Its rasterizer blends
-`100 * tile_size**2` Gaussians of a tile per iteration and is only exact for
-tiles that hold no more than that, 25,600 at 16 and 6,400 at 8; the test scene
-has up to 8,833 in a tile. `rasterize_to_pixels_sparse` and the
-`rasterize_*contributing_gaussian*` functions accept tile sizes 4 and 16 only,
-so to feed them the intersection lists in `meta`, call `rasterization()` with
-`tile_size=16`.
-
 **What differs in the kernels on wavefront-32.**
 
-- `tile_size=8` for dense 3DGS rasterization uses
+- `tile_size=8` for dense 3DGS rasterization, the ROCm default (see above), uses
   `rasterize_bs32_multitile_to_pixels_3dgs_bwd_kernel` for up to 16 colour
   channels, and the generic backward kernel above that. The wave64 kernel
-  described above is not compiled.
+  described above is not compiled. Known limitation: where a Gaussian's alpha
+  in a pixel is within about 1e-6 of the 1/255 threshold, this kernel can
+  decide differently from the forward pass and from the `tile_size=16`
+  backward kernel whether the Gaussian counts there. The image is not
+  affected. In the two pixels traced, that Gaussian's `means2d` gradient moved
+  by 1%; in 9 of 40 random test scenes at least one gradient element differed
+  from `tile_size=16` by more than rtol 1e-3. The cause is not established.
 - The three world-space (eval3d) rasterizer files are compiled without
   floating-point contraction. With hipcc's default contraction, `v_scales` and
   `v_quats` of Gaussians with a scale below about 3e-4 lose accuracy on gfx1250
@@ -269,12 +277,16 @@ so to feed them the intersection lists in `meta`, call `rasterization()` with
   the same, entry for entry. The limit is `GSPLAT_ISECT_WAVE_MIN_TILES`;
   `GSPLAT_EXTRA_DEFINES="GSPLAT_ISECT_WAVE_MIN_TILES=0"` builds the stock
   kernel.
-- Three more kernels have a wave32 path. Each is a switch in
-  `gsplat/cuda/include/Utils.cuh` that is on for wavefront-32 targets and off
-  for wavefront-64 ones, where the compiled kernels are the same as before.
+- Three more kernel paths are switches in `gsplat/cuda/include/Utils.cuh`.
+  `GSPLAT_FWD_F4_MAXCDIM` is on for wavefront-32 targets only.
+  `GSPLAT_PROJ_BWD_DIRECT_WRITE` and `GSPLAT_SH_BWD_ROW_KERNEL` are on for
+  every ROCm target; the wavefront-64 builds of these two compile for gfx942
+  and gfx950 but have not been run, and every timing below is from MI455X.
   `GSPLAT_EXTRA_DEFINES` sets a switch explicitly, for example
-  `GSPLAT_EXTRA_DEFINES="GSPLAT_SH_BWD_ROW_KERNEL=0"`.
-  - `GSPLAT_FWD_F4_MAXCDIM` (64; 0 builds the stock kernel). Up to that many
+  `GSPLAT_EXTRA_DEFINES="GSPLAT_SH_BWD_ROW_KERNEL=0 GSPLAT_PROJ_BWD_DIRECT_WRITE=0"`
+  for the stock kernels.
+  - `GSPLAT_FWD_F4_MAXCDIM` (64 on wavefront-32, 0 on wavefront-64; 0 builds
+    the stock kernel). Up to that many
     colour channels, the forward rasterizer keeps the Gaussians of a tile
     batch in shared memory as two `float4` each and reads the next entry while
     it blends the current one. The image is the same, bit for bit. Above 64
@@ -287,7 +299,11 @@ so to feed them the intersection lists in `meta`, call `rasterization()` with
     and with atomic adds otherwise. The stock kernels first sum the lanes of a
     wave that hold the same Gaussian and let one of them do the atomic adds.
     The gradients differ from the stock kernels' in the last bits; against a
-    float64 reference the mean error is the same to within 6%.
+    float64 reference the mean error is the same to within 6%. The stock
+    write-out labels the lanes by Gaussian index alone, so with batch
+    dimensions and fewer Gaussians than a wave has lanes it adds the gradients
+    of different batch elements together (this is in the upstream code as
+    well); writing directly does not have that problem.
   - `GSPLAT_SH_BWD_ROW_KERNEL` (1; 0 uses the stock kernel everywhere). The
     spherical-harmonics backward pass for dense input with masks and three
     channels, which is what `rasterization(packed=False)` runs, clears
@@ -305,8 +321,13 @@ so to feed them the intersection lists in `meta`, call `rasterization()` with
 
 - Build: wheel and all JIT/experimental extensions compile with 0 errors
   (about 18 minutes for the wheel with `MAX_JOBS=64`).
-- Tests: **3056 passed, 157 skipped, 8 xfailed, 5 xpassed, 5 failed** (about
-  7.5 minutes). The 5 failures are:
+- Tests: **3060 passed, 157 skipped, 8 xfailed, 5 xpassed, 5 failed** (about
+  7.5 minutes). In one of three such runs a sixth test failed,
+  `test_rasterization.py::test_rasterization[...-batch_dims234-True-True-lidar-...-parallel_batch-render]`,
+  with 6 of 1,382,400 elements off by up to 3.6e-4 where 3e-4 is allowed. Its
+  two sibling lidar cases are on the ROCm xfail list for mismatches of that
+  size. It passed in 12 of 12 runs of the lidar cases on their own; why it
+  varies between runs was not looked into. The 5 failures are:
   - `test_basic.py::test_projection[batch_dims{1,2}-{True,False}-True-pinhole]`,
     four cases: one `v_quats` element out of about 677,000 is outside the
     tolerance, the same kind of mismatch as on MI300X. It is the same element
@@ -325,7 +346,7 @@ so to feed them the intersection lists in `meta`, call `rasterization()` with
 **Training benchmark.** Mip-NeRF 360 `stump`, `examples/simple_trainer.py
 default --data_factor 4`, 30,000 steps, two runs per row, all eight runs in one
 session. The trainer has no tile-size option, so it runs at the library
-default. These runs were made while that was still 16 on MI455X, and the
+default. These runs were made while that was still 16, and the
 `tile_size=8` rows overrode it; the kernels are the same. The "stock" rows are
 the build before the three switches above were added, which is what they
 compile to when set to 0.
@@ -333,7 +354,7 @@ compile to when set to 0.
 | `tile_size` | Training | PSNR | SSIM | LPIPS | Render | Gaussians |
 |---|---|---|---|---|---|---|
 | 16 | 226 s, 226 s | 26.83, 26.92 | 0.781, 0.783 | 0.145, 0.144 | 2.30, 2.32 ms/image | 4.64 M, 4.64 M |
-| 8 (default on MI455X) | 218 s, 217 s | 26.84, 26.87 | 0.781, 0.781 | 0.145, 0.145 | 2.27, 2.22 ms/image | 4.74 M, 4.68 M |
+| 8 (the ROCm default) | 218 s, 217 s | 26.84, 26.87 | 0.781, 0.781 | 0.145, 0.145 | 2.27, 2.22 ms/image | 4.74 M, 4.68 M |
 | 16, stock forward, projection and SH kernels | 242 s, 242 s | 26.91, 26.91 | 0.784, 0.782 | 0.142, 0.143 | 2.50, 2.50 ms/image | 4.71 M, 4.73 M |
 | 8, stock forward, projection and SH kernels | 223 s, 221 s | 26.83, 26.88 | 0.781, 0.782 | 0.145, 0.144 | 2.31, 2.28 ms/image | 4.76 M, 4.59 M |
 
@@ -356,7 +377,7 @@ trainer's settings (`packed=False`):
 | All GPU kernels of the step, without the image upload | 5.19 ms (with the three stock kernels: 5.90 ms) | 4.29 ms (4.91 ms) |
 
 `tile_size=8` is the faster setting on MI455X for this scene, by 4% in training
-and by 3% in rendering, which is why it is the default there. With the default
+and by 3% in rendering. With the default
 in place, the unmodified trainer took 216 s, and 228 s with the default
 overridden to 16 (one run each, in a later session; PSNR 26.90 and 26.88). At
 `tile_size=8` the three switches save 0.6 ms of kernel time per step on the
