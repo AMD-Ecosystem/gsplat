@@ -77,8 +77,8 @@ static_assert(
 #    ifndef GSPLAT_ISECT_WAVE_MIN_TILES
 #        define GSPLAT_ISECT_WAVE_MIN_TILES 64
 #    endif
-// The switches below default to on for wave32 targets only; a wave64 build
-// compiles the stock kernels unless they are set explicitly.
+// The two switches below are on for every ROCm target; 0 compiles the stock
+// kernels.
 //
 // spherical_harmonics_bwd (SphericalHarmonicsCUDA.cu): 1 handles dense input
 // with masks and three-channel coefficients with one thread per coefficient row
@@ -86,19 +86,19 @@ static_assert(
 // a fill. 0 always uses the stock kernel, one thread per (row, channel), which
 // also writes the zeros of masked rows.
 #    ifndef GSPLAT_SH_BWD_ROW_KERNEL
-#        define GSPLAT_SH_BWD_ROW_KERNEL (GSPLAT_WARP_SIZE == 32)
+#        define GSPLAT_SH_BWD_ROW_KERNEL 1
 #    endif
 // projection_ewa_3dgs_{fused,packed}_bwd: 1 has every thread write its
 // per-Gaussian gradients itself (a store when it is the only writer, else
 // atomic adds). 0 compiles the stock write-out, a labeled warp reduction with
 // leader election in front of the atomic adds.
 #    ifndef GSPLAT_PROJ_BWD_DIRECT_WRITE
-#        define GSPLAT_PROJ_BWD_DIRECT_WRITE (GSPLAT_WARP_SIZE == 32)
+#        define GSPLAT_PROJ_BWD_DIRECT_WRITE 1
 #    endif
 // rasterize_to_pixels_3dgs_fwd (RasterizeToPixels3DGSSerialBatchFwd.cu):
 // largest channel count that stores the per-tile Gaussian batch as two float4
 // per entry and reads entry t + 1 while entry t is being blended. 0 compiles
-// the stock batch layout only.
+// the stock batch layout only, which is the default for wave64 targets.
 #    ifndef GSPLAT_FWD_F4_MAXCDIM
 #        if GSPLAT_WARP_SIZE == 32
 #            define GSPLAT_FWD_F4_MAXCDIM 64

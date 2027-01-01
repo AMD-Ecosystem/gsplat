@@ -1,7 +1,8 @@
 """Kernel paths that depend on the ROCm build switches in ``Utils.cuh`` (ROCm only).
 
 Three switches select a different kernel, or a different write-out inside a
-kernel, and default to on for wave32 GPUs (gfx1250 / MI455X):
+kernel. The first two are on for every ROCm GPU, the third for wave32 GPUs
+(gfx1250 / MI455X) only:
 
 * ``GSPLAT_SH_BWD_ROW_KERNEL``: ``spherical_harmonics`` backward for dense
   input with masks and three channels runs one thread per coefficient row,
@@ -14,7 +15,7 @@ kernel, and default to on for wave32 GPUs (gfx1250 / MI455X):
 
 The tests compare against references that do not depend on the switches
 (PyTorch implementations, a closed form, the other layout), so they hold for
-every build; on a wave32 build they run the paths above.
+every build; with the switches at their defaults they run the paths above.
 
 Usage:
 ```bash
@@ -217,14 +218,6 @@ def test_sh_backward_all_masked(D: int, batch_dims: Tuple[int, ...]):
 ################################################################
 
 
-def _wave_size() -> int:
-    """Lanes per wave of the GPU; the build switches default to on for 32."""
-    from gsplat.cuda.build import rocm_warp_size_for_arch
-
-    arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
-    return rocm_warp_size_for_arch(arch) if arch else 64
-
-
 def _projection_scene(N: int, C: int, batch_dims: Tuple[int, ...]):
     """Gaussians in front of C cameras that look down +z from slightly different
     poses; roughly a third of the (camera, Gaussian) pairs are off screen."""
@@ -274,7 +267,7 @@ def _projection_scene(N: int, C: int, batch_dims: Tuple[int, ...]):
 @pytest.mark.parametrize("C", [1, 3])
 @pytest.mark.parametrize("N", [1, 20, 31, 32, 33, 257, 5000])
 def test_projection_backward_reference(
-    request, N: int, C: int, packed: bool, batch_dims: Tuple[int, ...], use_covars: bool
+    N: int, C: int, packed: bool, batch_dims: Tuple[int, ...], use_covars: bool
 ):
     """Per-Gaussian projection gradients against a float64 PyTorch reference.
 
@@ -282,17 +275,12 @@ def test_projection_backward_reference(
     writer) and several (the cameras of a Gaussian are summed), and Gaussians
     that are culled everywhere (their gradient is never written and has to be
     zero).
+
+    A build with ``GSPLAT_PROJ_BWD_DIRECT_WRITE=0`` fails the cases with batch
+    dimensions and fewer Gaussians than a wave has lanes: the stock write-out
+    sums the lanes of a wave by Gaussian index alone, which adds the gradients
+    of different batch elements together.
     """
-    if batch_dims and N < 64 and _wave_size() == 64:
-        # GSPLAT_PROJ_BWD_DIRECT_WRITE is off by default for wave64 targets.
-        request.applymarker(
-            pytest.mark.xfail(
-                strict=False,
-                reason="the stock write-out sums the lanes of a wave by Gaussian index "
-                "alone: with batch dimensions and fewer Gaussians than a wave holds, "
-                "the gradients of different batch elements are added together",
-            )
-        )
     from gsplat.cuda._torch_impl import (
         _fully_fused_projection,
         _quat_scale_to_covar_preci,
